@@ -9,6 +9,7 @@
    [metabase.config.core :as config]
    [metabase.embedding.settings :as embedding.settings]
    [metabase.mcp.core :as mcp]
+   [metabase.panda-chat.settings :as panda-chat.settings]
    [metabase.request.core :as request]
    [metabase.server.settings :as server.settings]
    [metabase.settings.core :as setting]
@@ -237,6 +238,7 @@
                                     (format "'nonce-%s'" nonce))
                                   "https://maps.google.com"
                                   "https://accounts.google.com"
+                                  (panda-chat.settings/csp-origin)
                                   (when (analytics/anon-tracking-enabled)
                                     "https://www.google-analytics.com")
                                   ;; for webpack hot reloading
@@ -266,7 +268,10 @@
                                    (str "http://localhost:" cljs-dev-port))
                                  "https://accounts.google.com"]
                   :style-src-attr ["'self'"]
-                  :frame-src    (parse-allowed-iframe-hosts (server.settings/allowed-iframe-hosts))
+                  :frame-src    (concat
+                                 (parse-allowed-iframe-hosts (server.settings/allowed-iframe-hosts))
+                                 (when-let [origin (panda-chat.settings/csp-origin)]
+                                   [origin]))
                   :font-src     (into (cond-> always-allowed-resource-hosts
                                         config/is-dev? (conj frontend-address))
                                       (application-font-files->hosts))

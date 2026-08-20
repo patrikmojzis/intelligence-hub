@@ -29,6 +29,7 @@ export function SettingsNav() {
       <SettingsNavItem path="email" label={t`Email`} icon="mail" />
       <SettingsNavItem path="slack" label={t`Slack`} icon="slack" />
       <SettingsNavItem path="webhooks" label={t`Webhooks`} icon="webhook" />
+      <SettingsNavItem path="panda-chat" label={t`Panda Chat`} icon="comment" />
       <NavDivider />
       <SettingsNavItem
         path="localization"

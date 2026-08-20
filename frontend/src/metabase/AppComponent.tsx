@@ -35,6 +35,7 @@ import { AppContainer, AppContent, AppContentContainer } from "./App.styled";
 import { AppKBarProvider } from "./AppKBarProvider";
 import ErrorBoundary from "./ErrorBoundary";
 import { useTokenRefresh } from "./api/utils/use-token-refresh";
+import { PandaChatWidgetController } from "./app/components/PandaChatWidget/PandaChatWidgetController";
 import { Metabot } from "./metabot/components/Metabot";
 import { NewModals } from "./new/components/NewModals/NewModals";
 import { Palette } from "./palette/components/Palette";
@@ -114,6 +115,7 @@ function App({
       <ScrollToTop>
         <AppKBarProvider>
           <KeyboardTriggeredErrorModal />
+          <PandaChatWidgetController />
           <AppContainer className={CS.spread}>
             <AppBanner />
             {isAppBarVisible && <AppBarContainer />}

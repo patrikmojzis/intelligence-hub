@@ -5,6 +5,7 @@
    [clojure.test :refer :all]
    [environ.core :as env]
    [metabase.config.core :as config]
+   [metabase.panda-chat.settings :as panda-chat.settings]
    [metabase.server.instance :as server.instance]
    [metabase.server.middleware.security :as mw.security]
    [metabase.server.settings :as server.settings]
@@ -33,6 +34,14 @@
     (with-redefs [config/is-dev? true]
       (is (not (str/includes? (csp-directive "script-src") "sha256")))
       (is (str/includes? (csp-directive "script-src") "'unsafe-inline'")))))
+
+(deftest panda-chat-csp-origin-test
+  (testing "the complete saved configuration adds only its exact origin"
+    (with-redefs [panda-chat.settings/csp-origin (constantly "https://chat.salespanda.app")]
+      (is (str/includes? (csp-directive "script-src") "https://chat.salespanda.app"))
+      (is (str/includes? (csp-directive "frame-src") "https://chat.salespanda.app"))
+      (is (not (str/includes? (csp-directive "script-src") "*.salespanda.app")))
+      (is (not (str/includes? (csp-directive "frame-src") "*.salespanda.app"))))))
 
 (deftest csp-header-frame-ancestor-tests
   (mt/with-premium-features #{:embedding}

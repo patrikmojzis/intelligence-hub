@@ -1,10 +1,5 @@
 import type { Store } from "@reduxjs/toolkit";
-import {
-  IndexRedirect,
-  IndexRoute,
-  Route,
-  type RouteComponent,
-} from "react-router";
+import { IndexRedirect, Route, type RouteComponent } from "react-router";
 
 import { AdminSettingsLayout } from "metabase/admin/components/AdminLayout/AdminSettingsLayout";
 import { NotFound } from "metabase/common/components/ErrorPages";
@@ -20,6 +15,7 @@ import { EmailSettingsPage } from "./settings/components/SettingsPages/EmailSett
 import { GeneralSettingsPage } from "./settings/components/SettingsPages/GeneralSettingsPage";
 import { LocalizationSettingsPage } from "./settings/components/SettingsPages/LocalizationSettingsPage";
 import { MapsSettingsPage } from "./settings/components/SettingsPages/MapsSettingsPage";
+import { PandaChatSettingsPage } from "./settings/components/SettingsPages/PandaChatSettingsPage";
 import { PublicSharingSettingsPage } from "./settings/components/SettingsPages/PublicSharingSettingsPage";
 import { SlackSettingsPage } from "./settings/components/SettingsPages/SlackSettingsPage";
 import { UploadSettingsPage } from "./settings/components/SettingsPages/UploadSettingsPage";
@@ -69,6 +65,7 @@ export const getSettingsRoutes = (
         component={() => <PLUGIN_AUTH_PROVIDERS.SettingsOIDCForm />}
       />
       <Route path="maps" component={MapsSettingsPage} />
+      <Route path="panda-chat" component={PandaChatSettingsPage} />
       <Route path="localization" component={LocalizationSettingsPage} />
       <Route path="uploads" component={UploadSettingsPage} />
       <Route path="public-sharing" component={PublicSharingSettingsPage} />

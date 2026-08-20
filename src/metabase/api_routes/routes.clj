@@ -45,6 +45,7 @@
    [metabase.notification.api]
    [metabase.oauth-server.api.admin]
    [metabase.osi.ai-context.api]
+   [metabase.panda-chat.api]
    [metabase.permissions-rest.api]
    [metabase.premium-features.api]
    [metabase.product-feedback.api]
@@ -103,6 +104,7 @@
          metabase.mcp.callback-api/keep-me
          metabase.oauth-server.api.admin/keep-me
          metabase.osi.ai-context.api/keep-me
+         metabase.panda-chat.api/keep-me
          metabase.measures.api/keep-me
          metabase.metrics.api/keep-me
          metabase.model-persistence.api/keep-me
@@ -214,6 +216,7 @@
    "/notify"               (+static-apikey metabase.sync.api/notify-routes)
    "/oauth"                (+auth 'metabase.oauth-server.api.admin)
    "/osi"                  {"/ai-context" (+auth 'metabase.osi.ai-context.api)}
+   "/panda-chat-widget"    (+auth 'metabase.panda-chat.api)
    "/permissions"          (+auth 'metabase.permissions-rest.api)
    "/persist"              (+auth 'metabase.model-persistence.api)
    "/premium-features"     (+auth metabase.premium-features.api/routes)

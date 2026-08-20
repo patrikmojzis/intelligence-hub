@@ -35,6 +35,7 @@ export * from "./moderation";
 export * from "./notification";
 export * from "./oauth";
 export * from "./parameters";
+export * from "./panda-chat-widget";
 export * from "./permission";
 export * from "./persist";
 export * from "./premium-features";
