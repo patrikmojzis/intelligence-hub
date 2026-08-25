@@ -5,6 +5,7 @@ import {
   enterpriseRoutes,
   ossRoutes,
   premiumRoutes,
+  removedRoutes,
   routeObjtoArray,
   upsellRoutes,
 } from "./setup";
@@ -23,7 +24,10 @@ const routes = routeObjtoArray({
   ...enterpriseRoutes, // different license component
 });
 
-const notFoundRoutes = routeObjtoArray(premiumRoutes);
+const notFoundRoutes = routeObjtoArray({
+  ...premiumRoutes,
+  ...removedRoutes,
+});
 const upsells = routeObjtoArray(upsellRoutes);
 
 describe("Admin Settings Routing - Enterprise without features", () => {
@@ -62,9 +66,9 @@ describe("Admin Settings Routing - Enterprise without features", () => {
     );
   });
 
-  describe("does not render the premium routes", () => {
+  describe("does not render unavailable routes", () => {
     it.each(notFoundRoutes)(
-      "should not find the $name enterprise route",
+      "should not find the $name route",
       async ({ path }) => {
         await setup({ isAdmin: true, initialRoute: path });
         expect(

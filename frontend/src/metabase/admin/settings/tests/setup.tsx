@@ -72,14 +72,17 @@ export const ossRoutes: RouteMap = {
     testPattern: /Enable Public Sharing/i,
   },
   license: { path: "/license", testPattern: /Looking for more/i },
-  appearance: {
-    path: "/appearance",
-    testPattern: /Make Metabase look like you/i,
-  },
   cloud: { path: "/cloud", testPattern: /Migrate to Metabase Cloud/i },
   remoteSync: {
     path: "/remote-sync",
     testPattern: /Manage your Metabase content in Git/i,
+  },
+};
+
+export const removedRoutes: RouteMap = {
+  appearance: {
+    path: "/appearance",
+    testPattern: /We're a little lost\.\.\./i,
   },
 };
 

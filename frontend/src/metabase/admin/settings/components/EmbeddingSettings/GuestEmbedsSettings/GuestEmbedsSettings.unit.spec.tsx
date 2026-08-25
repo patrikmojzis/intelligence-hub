@@ -47,12 +47,12 @@ describe("GuestEmbedsSettings", () => {
     const relatedSettingCards = await screen.findAllByTestId(
       "related-setting-card",
     );
-    expect(relatedSettingCards).toHaveLength(5);
+    expect(relatedSettingCards).toHaveLength(4);
 
     expect(await screen.findByText("Security")).toBeInTheDocument();
     expect(await screen.findByText("Databases")).toBeInTheDocument();
     expect(await screen.findByText("People")).toBeInTheDocument();
     expect(await screen.findByText("Permissions")).toBeInTheDocument();
-    expect(await screen.findByText("Appearance")).toBeInTheDocument();
+    expect(screen.queryByText("Appearance")).not.toBeInTheDocument();
   });
 });

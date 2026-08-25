@@ -36,7 +36,6 @@ export function SettingsNav() {
         icon="globe"
       />
       <SettingsNavItem path="maps" label={t`Maps`} icon="pinmap" />
-      <SettingsNavItem path="appearance" label={t`Appearance`} icon="palette" />
       <NavDivider />
       <SettingsNavItem path="uploads" label={t`Uploads`} icon="upload" />
       <SettingsNavItem

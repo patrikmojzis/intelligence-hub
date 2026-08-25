@@ -75,6 +75,12 @@ describe("SettingsNav", () => {
     expect(screen.queryByText("Remote sync")).not.toBeInTheDocument();
   });
 
+  it("should hide Appearance nav item", async () => {
+    await setup({ initialRoute: "/admin/settings/general" });
+
+    expect(screen.queryByText("Appearance")).not.toBeInTheDocument();
+  });
+
   it("should highlight the active nav item", async () => {
     await setup({ initialRoute: "/admin/settings/general" });
 

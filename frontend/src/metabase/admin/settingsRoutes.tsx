@@ -1,10 +1,5 @@
 import type { Store } from "@reduxjs/toolkit";
-import {
-  IndexRedirect,
-  IndexRoute,
-  Route,
-  type RouteComponent,
-} from "react-router";
+import { IndexRedirect, Route, type RouteComponent } from "react-router";
 
 import { AdminSettingsLayout } from "metabase/admin/components/AdminLayout/AdminSettingsLayout";
 import { NotFound } from "metabase/common/components/ErrorPages";
@@ -14,7 +9,6 @@ import type { State } from "metabase/redux/store";
 import { GoogleAuthForm } from "./settings/auth/components/GoogleAuthForm";
 import { SettingsLdapForm } from "./settings/components/SettingsLdapForm";
 import { SettingsNav } from "./settings/components/SettingsNav";
-import { AppearanceSettingsPage } from "./settings/components/SettingsPages/AppearanceSettingsPage";
 import { AuthenticationSettingsPage } from "./settings/components/SettingsPages/AuthenticationSettingsPage";
 import { EmailSettingsPage } from "./settings/components/SettingsPages/EmailSettingsPage";
 import { GeneralSettingsPage } from "./settings/components/SettingsPages/GeneralSettingsPage";
@@ -72,7 +66,6 @@ export const getSettingsRoutes = (
       <Route path="localization" component={LocalizationSettingsPage} />
       <Route path="uploads" component={UploadSettingsPage} />
       <Route path="public-sharing" component={PublicSharingSettingsPage} />
-      <Route path="appearance" component={() => <AppearanceSettingsPage />} />
       <Route path="*" component={NotFound} />
     </Route>
   );

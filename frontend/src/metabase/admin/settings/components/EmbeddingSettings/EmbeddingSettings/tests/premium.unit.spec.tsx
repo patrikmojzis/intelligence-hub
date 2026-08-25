@@ -77,7 +77,7 @@ describe("EmbeddingSdkSettings (EE with Embedding SDK token)", () => {
     });
   });
 
-  it("should show Security and Appearance in related settings", async () => {
+  it("should show Security but not Appearance in related settings", async () => {
     await setup({
       isEmbeddingSdkEnabled: true,
       isEmbeddingSimpleEnabled: true,
@@ -85,6 +85,6 @@ describe("EmbeddingSdkSettings (EE with Embedding SDK token)", () => {
     });
 
     expect(screen.getByText("Security")).toBeInTheDocument();
-    expect(screen.getByText("Appearance")).toBeInTheDocument();
+    expect(screen.queryByText("Appearance")).not.toBeInTheDocument();
   });
 });

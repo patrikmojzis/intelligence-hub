@@ -5,6 +5,7 @@ import {
   enterpriseRoutes,
   ossRoutes,
   premiumRoutes,
+  removedRoutes,
   routeObjtoArray,
   upsellRoutes,
 } from "./setup";
@@ -22,6 +23,8 @@ const setup = async ({
     enterprisePlugins: "*", // means all enterprise plugins
   });
 };
+
+const removed = routeObjtoArray(removedRoutes);
 
 const routes = routeObjtoArray({
   ...ossRoutes,
@@ -53,6 +56,16 @@ describe("Admin Settings Routing - Enterprise with all features", () => {
               : screen.getByText(testPattern),
           ).toBeInTheDocument();
         });
+      },
+    );
+  });
+
+  describe("does not render removed routes", () => {
+    it.each(removed)(
+      "does not render the $name route",
+      async ({ path, testPattern }) => {
+        await setup({ isAdmin: true, initialRoute: path });
+        expect(await screen.findByText(testPattern)).toBeInTheDocument();
       },
     );
   });

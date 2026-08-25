@@ -47,15 +47,6 @@ export const getModularEmbeddingRelatedSettingItems = ({
       name: t`Permissions`,
       to: "/admin/permissions",
     },
-    ...(hasSimpleEmbedding
-      ? [
-          {
-            icon: "palette" as const,
-            name: t`Appearance`,
-            to: "/admin/settings/appearance",
-          },
-        ]
-      : []),
     ...(isTenantsFeatureAvailable
       ? [
           {
@@ -92,10 +83,5 @@ export const getGuestEmbedsRelatedSettingItems = (): RelatedSettingItem[] => [
     icon: "group",
     name: t`Permissions`,
     to: "/admin/permissions",
-  },
-  {
-    icon: "palette",
-    name: t`Appearance`,
-    to: "/admin/settings/appearance",
   },
 ];
