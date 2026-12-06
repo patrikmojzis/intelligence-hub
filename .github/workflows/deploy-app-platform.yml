@@ -4,7 +4,14 @@ on:
   push:
     branches:
       - master
+    paths-ignore:
+      - .github/workflows/deploy-app-platform.yml
   workflow_dispatch:
+    inputs:
+      previous_digest:
+        description: "Optional prior image digest for a workflow-only correction"
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -24,6 +31,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Validate deployment configuration
         if: github.ref == 'refs/heads/master'
@@ -63,6 +71,7 @@ jobs:
         run: npx --yes bun@1.3.14 audit --audit-level=critical
 
       - name: Free runner disk space
+        if: ${{ !inputs.previous_digest }}
         uses: ./.github/actions/maximize-disk-space
 
       - name: Set up Docker Buildx
@@ -76,7 +85,27 @@ jobs:
       - name: Log in to DigitalOcean Container Registry
         run: doctl registry login --expiry-seconds 7200
 
+      - name: Identify the exact source revision to test
+        id: source
+        env:
+          PREVIOUS_DIGEST: ${{ inputs.previous_digest }}
+          REPOSITORY: registry.digitalocean.com/${{ vars.DIGITALOCEAN_REGISTRY }}/intelligence-hub
+        run: |
+          set -euo pipefail
+          sha=$GITHUB_SHA
+          if [[ -n "$PREVIOUS_DIGEST" ]]; then
+            [[ "$PREVIOUS_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+            git diff --quiet HEAD^ HEAD -- . ':(exclude).github/workflows/deploy-app-platform.yml'
+            sha=$(git rev-parse HEAD^)
+            # Require both the expected parent tag and its independently recorded digest.
+            docker pull "$REPOSITORY:$sha"
+            docker image inspect "$REPOSITORY:$sha" --format '{{json .RepoDigests}}' |
+              jq -e --arg ref "$REPOSITORY@$PREVIOUS_DIGEST" 'index($ref) != null'
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
       - name: Build and push the production image
+        if: ${{ !inputs.previous_digest }}
         id: image
         uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
         with:
@@ -96,25 +125,32 @@ jobs:
 
       - name: Verify the published runtime
         env:
-          IMAGE: registry.digitalocean.com/${{ vars.DIGITALOCEAN_REGISTRY }}/intelligence-hub@${{ steps.image.outputs.digest }}
+          IMAGE: registry.digitalocean.com/${{ vars.DIGITALOCEAN_REGISTRY }}/intelligence-hub@${{ steps.image.outputs.digest || inputs.previous_digest }}
         run: |
           docker run --rm --network none --entrypoint java "$IMAGE" -XX:-UseBASE64Intrinsics -version 2>&1 | grep -F '25.0.5.1+2'
           docker run --rm --network none --entrypoint /bin/sh "$IMAGE" -ec 'grep -q -- "-XX:-UseBASE64Intrinsics" /app/run_metabase.sh && test -s /app/metabase.jar'
 
       - name: Smoke test the image before promotion
         env:
-          IMAGE: registry.digitalocean.com/${{ vars.DIGITALOCEAN_REGISTRY }}/intelligence-hub@${{ steps.image.outputs.digest }}
+          IMAGE_SHA: ${{ steps.source.outputs.sha }}
+          IMAGE: registry.digitalocean.com/${{ vars.DIGITALOCEAN_REGISTRY }}/intelligence-hub@${{ steps.image.outputs.digest || inputs.previous_digest }}
         run: |
           set -euo pipefail
+          # Quartz normally derives its instance ID from DNS, unavailable on this isolated network.
           id=$(docker run -d --network none --memory 2g \
-            -e JAVA_OPTS=-Xmx1200m -e MB_JETTY_HOST=127.0.0.1 \
+            -e 'JAVA_OPTS=-Xmx1200m -Dorg.quartz.scheduler.instanceId=hub-smoke' -e MB_JETTY_HOST=127.0.0.1 \
             -e MB_ANON_TRACKING_ENABLED=false -e MB_CHECK_FOR_UPDATES=false \
             -e MB_LOAD_SAMPLE_CONTENT=false -e MB_ENABLE_PUBLIC_SHARING=false \
             -e MB_DISABLE_SCHEDULER=true "$IMAGE")
-          trap 'docker rm -f "$id" >/dev/null' EXIT
+          cleanup() {
+            docker inspect -f 'exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$id"
+            docker logs "$id" 2>&1 | grep -E 'Caused by:|Initialization FAILED' | grep -Evi 'secret|password|token|jdbc:|setup/' | tail -8 || true
+            docker rm -f "$id" >/dev/null
+          }
+          trap cleanup EXIT
           url=http://127.0.0.1:3000/api
           docker exec "$id" curl -fsS --retry 90 --retry-delay 4 --retry-all-errors --max-time 4 "$url/health" | jq -e '.status == "ok"'
-          docker exec "$id" curl -fsS "$url/session/properties" | jq -e --arg sha "$GITHUB_SHA" '.version.tag == ("v1.64.10-intelligence-hub-" + $sha)'
+          docker exec "$id" curl -fsS "$url/session/properties" | jq -e --arg sha "$IMAGE_SHA" '.version.tag == ("v1.64.10-intelligence-hub-" + $sha)'
           for path in user/current database panda-chat-widget/config; do
             test "$(docker exec "$id" curl -sS -o /dev/null -w '%{http_code}' "$url/$path")" = 401
           done
@@ -125,7 +161,7 @@ jobs:
         uses: digitalocean/app_action/deploy@cc55bc9b848d25f9c1c9f831cf843fbab3fbfb15 # v2
         env:
           APP_DOMAIN_NAME: ${{ vars.APP_DOMAIN_NAME }}
-          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest || inputs.previous_digest }}
           MB_DB_CONNECTION_URI: ${{ secrets.MB_DB_CONNECTION_URI }}
           MB_DB_PASS: ${{ secrets.MB_DB_PASS }}
           MB_DB_USER: ${{ secrets.MB_DB_USER }}
