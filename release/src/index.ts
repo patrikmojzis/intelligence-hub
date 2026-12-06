@@ -1,3 +1,4 @@
+export * from "./alert-upgrade-versions";
 export * from "./backports";
 export * from "./github";
 export * from "./linked-issues";
@@ -7,3 +8,4 @@ export * from "./slack";
 export * from "./version-helpers";
 export * from "./version-info";
 export * from "./cross-version-slack";
+export * from "./embedding-sdk-release-helpers";

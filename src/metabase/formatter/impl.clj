@@ -8,6 +8,7 @@
    [hiccup.util]
    [metabase.appearance.core :as appearance]
    [metabase.formatter.datetime :as datetime]
+   [metabase.formatter.duration :as duration]
    [metabase.models.visualization-settings :as mb.viz]
    [metabase.query-processor.streaming.common :as streaming.common]
    [metabase.types.core :as types]
@@ -139,12 +140,15 @@
                                  (= (::mb.viz/number-style viz-settings) "currency"))
 
         {::mb.viz/keys [number-separators decimals scale number-style
-                        prefix suffix currency-style currency]} global-settings
+                        prefix suffix currency-style currency
+                        duration-unit duration-style duration-precision]} global-settings
         currency           (when currency?
                              (keyword (or currency "USD")))
         integral?          (and (isa? (or effective_type base_type) :type/Integer) (integer? (or scale 1)))
         relation?          (isa? semantic_type :Relation/*)
-        percent?           (or (isa? semantic_type :type/Percentage) (= number-style "percent"))
+        duration?          (= number-style "duration")
+        percent?           (and (not duration?)
+                                (or (isa? semantic_type :type/Percentage) (= number-style "percent")))
         scientific?        (= number-style "scientific")
         [decimal grouping] (or number-separators
                                (get-in (appearance/custom-formatting) [:type/Number :number_separators])
@@ -156,36 +160,40 @@
                              (not grouping) (str/replace #"," ""))
         ;; A small cache of decimal-digits->formatter to avoid creating new ones all the time. This cache is bound by
         ;; the maximum number of decimal digits we can format which is 20 (constrained by `digits-after-decimal`).
-        fmtr-cache         (volatile! {})]
+        fmtr-cache         (volatile! {})
+        format-decimal     (fn [scaled-value]
+                             (let [decimals-in-value (digits-after-decimal scaled-value)
+                                   decimal-digits    (cond
+                                                       decimals    decimals ;; if user ever specifies # of decimals, use that
+                                                       integral?   0
+                                                       scientific? (min 2 (max decimals-in-value
+                                                                               ;; Scientific representation can introduce its own decimal
+                                                                               ;; digits even in integer numbers. Count how many integer
+                                                                               ;; digits are in the number (but limit to 2).
+                                                                               (int (Math/log10 (abs scaled-value)))))
+                                                       currency?   (get-in currency/currency [currency :decimal_digits])
+                                                       percent?    (min 2 decimals-in-value) ;; 5.5432 -> %554.32
+                                                       :else       (if (>= (abs scaled-value) 1)
+                                                                     (min 2 decimals-in-value) ;; values greater than 1 round to 2 decimal places
+                                                                     (let [n-figs (sig-figs-after-decimal scaled-value)]
+                                                                       (if (> n-figs 2)
+                                                                         (max 2 (- decimals-in-value (- n-figs 2))) ;; values less than 1 round to 2 sig-dig
+                                                                         decimals-in-value))))
+                                   fmtr              (or (@fmtr-cache decimal-digits)
+                                                         (let [fmt-str (cond-> base
+                                                                         (not (zero? decimal-digits)) (str "." (apply str (repeat decimal-digits "0")))
+                                                                         scientific?                  (str "E0"))
+                                                               fmtr    (doto (DecimalFormat. fmt-str symbols) (.setRoundingMode RoundingMode/HALF_UP))]
+                                                           (vswap! fmtr-cache assoc decimal-digits fmtr)
+                                                           fmtr))]
+                               (cond-> (.format ^DecimalFormat fmtr scaled-value)
+                                 (and (not currency?) (not decimals))
+                                 (strip-trailing-zeroes decimal))))]
     (fn [value]
       (if (number? value)
-        (let [scaled-value      (cond-> (* value (or scale 1))
-                                  percent?
-                                  (* 100))
-              decimals-in-value (digits-after-decimal scaled-value)
-              decimal-digits    (cond
-                                  decimals    decimals ;; if user ever specifies # of decimals, use that
-                                  integral?   0
-                                  scientific? (min 2 (max decimals-in-value
-                                                          ;; Scientific representation can introduce its own decimal
-                                                          ;; digits even in integer numbers. Count how many integer
-                                                          ;; digits are in the number (but limit to 2).
-                                                          (int (Math/log10 (abs scaled-value)))))
-                                  currency?   (get-in currency/currency [currency :decimal_digits])
-                                  percent?    (min 2 decimals-in-value) ;; 5.5432 -> %554.32
-                                  :else       (if (>= (abs scaled-value) 1)
-                                                (min 2 decimals-in-value) ;; values greater than 1 round to 2 decimal places
-                                                (let [n-figs (sig-figs-after-decimal scaled-value)]
-                                                  (if (> n-figs 2)
-                                                    (max 2 (- decimals-in-value (- n-figs 2))) ;; values less than 1 round to 2 sig-dig
-                                                    decimals-in-value))))
-              fmtr              (or (@fmtr-cache decimal-digits)
-                                    (let [fmt-str (cond-> base
-                                                    (not (zero? decimal-digits)) (str "." (apply str (repeat decimal-digits "0")))
-                                                    scientific?                  (str "E0"))
-                                          fmtr    (doto (DecimalFormat. fmt-str symbols) (.setRoundingMode RoundingMode/HALF_UP))]
-                                      (vswap! fmtr-cache assoc decimal-digits fmtr)
-                                      fmtr))]
+        (let [scaled-value (cond-> (* value (or scale 1))
+                             percent?
+                             (* 100))]
           (->NumericWrapper
            (let [inline-currency? (and currency?
                                        (or
@@ -200,9 +208,13 @@
              (when (and inline-currency? (= currency-style "code"))
                (.append sb (get-in currency/currency [currency :code]))
                (.append sb \space))
-             (.append sb (cond-> (.format ^DecimalFormat fmtr scaled-value)
-                           (and (not currency?) (not decimals))
-                           (strip-trailing-zeroes decimal)))
+             (.append sb (if duration?
+                           (duration/format-duration scaled-value {:unit      duration-unit
+                                                                   :style     duration-style
+                                                                   :precision duration-precision
+                                                                   :decimal   decimal
+                                                                   :grouping  grouping})
+                           (format-decimal scaled-value)))
              (when percent?
                (.append sb "%"))
              (when (and inline-currency? (= currency-style "name"))
@@ -216,11 +228,15 @@
 (mu/defn format-scalar-number :- (ms/InstanceOfClass NumericWrapper)
   "Format a number `n` and return it as a NumericWrapper; this type is used to do special formatting in other
   `pulse.render` namespaces."
-  ([n :- number?]
-   (map->NumericWrapper {:num-str   (cl-format nil (if (integer? n) "~:d" "~,2f") n)
-                         :num-value n}))
+  ([n :- [:maybe number?]]
+   (map->NumericWrapper (if n
+                          {:num-str   (cl-format nil (if (integer? n) "~:d" "~,2f") n)
+                           :num-value n}
+                          {:num-str "" :num-value nil})))
 
-  ([value column viz-settings]
+  ([value        :- number?
+    column       :- [:or :metabase.legacy-mbql.schema/legacy-column-metadata :metabase.lib.schema.metadata/lib-or-legacy-column]
+    viz-settings :- [:maybe ms/VisualizationSettings]]
    (let [fmttr (number-formatter column viz-settings true)]
      (fmttr value))))
 
@@ -287,14 +303,19 @@
 
 (mu/defn create-formatter
   "Create a formatter for a column based on its timezone, column metadata, and visualization-settings"
-  ([timezone-id :- [:maybe :string] col visualization-settings]
+  ([timezone-id            :- [:maybe :string]
+    col                    :- [:maybe [:or :metabase.legacy-mbql.schema/legacy-column-metadata :metabase.lib.schema.metadata/lib-or-legacy-column]]
+    visualization-settings :- [:maybe ms/VisualizationSettings]]
    (create-formatter timezone-id col visualization-settings true))
-  ([timezone-id :- [:maybe :string] col visualization-settings apply-formatting?]
+  ([timezone-id            :- [:maybe :string]
+    col                    :- [:maybe [:or :metabase.legacy-mbql.schema/legacy-column-metadata :metabase.lib.schema.metadata/lib-or-legacy-column]]
+    visualization-settings :- [:maybe ms/VisualizationSettings]
+    apply-formatting?      :- :boolean]
    (cond
      ;; for numbers, return a format function that has already computed the differences.
      ;; todo: do the same for temporal strings
      (and apply-formatting?
-          #_{:clj-kondo/ignore [:deprecated-var]} (types/temporal-field? col)) ; legacy usage -- do not use going forward
+          #_{:clj-kondo/ignore [:deprecated-var]} (types/temporal-field? (select-keys col [:base_type :effective_type]))) ; legacy usage -- do not use going forward
      (datetime/make-temporal-str-formatter timezone-id col visualization-settings)
 
      (and apply-formatting? (isa? (:semantic_type col) :type/Coordinate))
@@ -323,13 +344,23 @@
    (fn [column]
      (create-formatter timezone column settings format-rows?))))
 
+(defn- pivot-inline-currency-col
+  "Pivot exports render the currency symbol in the cell (matching the in-app pivot table), since pivot measures have no
+  column header to carry it. Express that by forcing `currency-in-header` off for currency columns -- the
+  override goes on the column's `:settings`, which wins [[number-formatter]]'s settings merge. Scoped to currency
+  columns so non-currency columns are untouched."
+  [col settings]
+  (cond-> col
+    (streaming.common/currency-settings? (streaming.common/viz-settings-for-col col settings))
+    (assoc-in [:settings :currency-in-header] false)))
+
 (defn- create-formatters
   "Value formatters for the columns at `indexes`; each formats a raw value via
   [[metabase.query-processor.streaming.common/format-value]] then the column's formatter."
   [columns indexes timezone settings format-rows?]
   (let [formatter-fn (get-formatter timezone settings format-rows?)]
     (mapv (fn [idx]
-            (let [formatter (formatter-fn (nth columns idx))]
+            (let [formatter (formatter-fn (pivot-inline-currency-col (nth columns idx) settings))]
               (fn [value]
                 (formatter (streaming.common/format-value value)))))
           indexes)))
@@ -341,11 +372,11 @@
   "Row/col/measure value formatters for a pivot export, keyed by `:row-formatters`/`:col-formatters`/`:val-formatters`.
   Shared by the CSV export and static-viz pivot render paths. `row-indexes`/`col-indexes`/`val-indexes` are column
   indexes into `columns`."
-  [columns      :- [:sequential :map]
+  [columns      :- [:sequential [:or :metabase.legacy-mbql.schema/legacy-column-metadata :metabase.lib.schema.metadata/lib-or-legacy-column]]
    row-indexes  :- [:maybe [:sequential :int]]
    col-indexes  :- [:maybe [:sequential :int]]
    val-indexes  :- [:maybe [:sequential :int]]
-   settings     :- [:maybe :map]
+   settings     :- [:maybe ms/VisualizationSettings]
    timezone     :- [:maybe :string]
    format-rows? :- :boolean]
   {:row-formatters (create-formatters columns row-indexes timezone settings format-rows?)

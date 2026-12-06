@@ -45,9 +45,17 @@ services:
       port: 3000
     envs:
       - key: JAVA_OPTS
-        value: -Xmx1200m
+        value: -Xmx1200m -XX:-UseBASE64Intrinsics
         scope: RUN_TIME
         type: GENERAL
+      - key: MB_ENABLE_PUBLIC_SHARING
+        value: "false"
+        scope: RUN_TIME
+        type: GENERAL
+      - key: MB_SESSION_SECRET_KEY
+        value: ${MB_SESSION_SECRET_KEY}
+        scope: RUN_TIME
+        type: SECRET
       - key: JAVA_TIMEZONE
         value: Europe/Bratislava
         scope: RUN_TIME

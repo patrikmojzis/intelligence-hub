@@ -1,6 +1,7 @@
 import fetchMock from "fetch-mock";
 
 import { screen, waitFor } from "__support__/ui";
+import * as Urls from "metabase/urls";
 
 import { setup } from "./setup";
 
@@ -23,7 +24,7 @@ describe("DataStudioLayout", () => {
         expect(screen.getByTestId("data-studio-nav")).toBeInTheDocument();
       });
 
-      expect(screen.getByText("Tables")).toBeInTheDocument();
+      expect(screen.getByText("Connected data")).toBeInTheDocument();
     });
 
     it("should render content area", async () => {
@@ -37,12 +38,42 @@ describe("DataStudioLayout", () => {
     });
   });
 
-  describe("workspaces tab", () => {
-    it("does not render the Workspaces tab on OSS", async () => {
-      setup({ remoteSyncBranch: "main" });
+  it.each([false, true])(
+    "hides transform navigation when transforms-enabled is %s",
+    async (enabled) => {
+      setup({ transformsSetupComplete: enabled, transformsEnabled: enabled });
+      expect(await screen.findByTestId("data-studio-nav")).toBeInTheDocument();
+      expect(
+        screen.queryByLabelText("Data transformation"),
+      ).not.toBeInTheDocument();
+    },
+  );
+
+  describe("settings tab", () => {
+    it("shows Settings for admins after transform setup is complete", async () => {
+      setup({ isAdmin: true, transformsSetupComplete: true });
+
+      const tab = await screen.findByLabelText("Settings");
+      expect(tab).toHaveAttribute("href", Urls.dataStudioSettings());
+    });
+
+    it("hides Settings before transform setup is complete", async () => {
+      setup({ isAdmin: true, transformsSetupComplete: false });
 
       expect(await screen.findByTestId("data-studio-nav")).toBeInTheDocument();
-      expect(screen.queryByLabelText("Workspaces")).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("Settings")).not.toBeInTheDocument();
+    });
+
+    it("hides Settings for non-admins even after transform setup is complete", async () => {
+      setup({
+        isAdmin: false,
+        canAccessTransforms: true,
+        transformsSetupComplete: true,
+        transformsEnabled: true,
+      });
+
+      expect(await screen.findByTestId("data-studio-nav")).toBeInTheDocument();
+      expect(screen.queryByLabelText("Settings")).not.toBeInTheDocument();
     });
   });
 });

@@ -4,7 +4,7 @@ import styled from "@emotion/styled";
 export const OptionEditorContainer = styled.div`
   display: flex;
   flex-direction: column;
-  padding: var(--mantine-spacing-md);
+  padding: var(--mantine-spacing-lg);
   gap: var(--mantine-spacing-sm);
 `;
 
@@ -20,7 +20,7 @@ export const AddMorePrompt = styled.div<{ isVisible: boolean }>`
 export const ErrorMessage = styled.div`
   text-align: center;
   font-size: 0.875rem;
-  color: var(--mb-color-error);
+  color: var(--mb-color-feedback-negative);
 `;
 
 export const TextArea = styled.textarea`

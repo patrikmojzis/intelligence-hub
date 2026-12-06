@@ -70,8 +70,8 @@
                                                                :document {:type "doc" :content [{:type "paragraph" :content [{:type "text" :text "Original content"}]}]}
                                                                :creator_id (mt/user->id :crowberto)}]
       (let [original-serialized (revision/serialize-instance :model/Document doc-id document)
-            _ (t2/update! :model/Document doc-id {:name "Updated Document"
-                                                  :document {:type "doc" :content [{:type "paragraph" :content [{:type "text" :text "Updated content"}]}]}})
+            _ (t2/update! :model/Document :id doc-id {:name "Updated Document"
+                                                      :document {:type "doc" :content [{:type "paragraph" :content [{:type "text" :text "Updated content"}]}]}})
             updated-document (t2/select-one :model/Document :id doc-id)]
         (testing "document was updated"
           (is (= "Updated Document" (:name updated-document)))
@@ -98,4 +98,5 @@
       (is (contains? excluded-columns :updated_at))
       (is (contains? excluded-columns :collection_id))
       (is (contains? excluded-columns :collection_position))
-      (is (= 8 (count excluded-columns)) "Should exclude exactly 5 metadata fields"))))
+      (is (contains? excluded-columns :public_uuid_prefix))
+      (is (= 11 (count excluded-columns)) "Should exclude exactly 11 metadata fields"))))

@@ -43,7 +43,6 @@
      nil))
 
 ;; These helpers only mutate the temp local AppDb.
-#_{:clj-kondo/ignore [:metabase/test-helpers-use-non-thread-safe-functions]}
 ;; TODO make this a :once fixture so that we avoid so much setup and tear down
 (defmacro with-index
   "Ensure a clean, small index."
@@ -97,11 +96,11 @@
             legacy-input   #(-> (t2/select-one [index-table :legacy_input] :model "table" :model_id (str table-id))
                                 :legacy_input
                                 json/decode+kw)
-            db-id          (t2/select-one-fn :db_id :model/Table table-id)
+            db-id          (t2/select-one-fn :db_id :model/Table :id table-id)
             db-name-fn     (comp :database_name legacy-input)
             alternate-name (str (random-uuid))]
         (is (= "Indexed Database" (db-name-fn)))
-        (t2/update! :model/Database db-id {:name alternate-name})
+        (t2/update! :model/Database :id db-id {:name alternate-name})
         (is (= alternate-name (db-name-fn)))))))
 
 (deftest partial-word-test
@@ -474,10 +473,10 @@
                        :collection_id coll-id})]
                     (fetch "indexed-entity" :name (:name miv)))))
           (testing "Changing values syncs the index"
-            (t2/update! :model/Card (:id model) (update model :dataset_query (fn [query]
-                                                                               (let [products-id (lib.metadata/field query (mt/id :products :id))]
-                                                                                 (-> query
-                                                                                     (lib/filter (lib/!= products-id (:model_pk miv))))))))
+            (t2/update! :model/Card :id (:id model) (update model :dataset_query (fn [query]
+                                                                                   (let [products-id (lib.metadata/field query (mt/id :products :id))]
+                                                                                     (-> query
+                                                                                         (lib/filter (lib/!= products-id (:model_pk miv))))))))
             (model-index/add-values! model-index)
             (let [miv2 (t2/select-one :model/ModelIndexValue :model_index_id (:id model-index))]
               (is (=? [(index-entity
@@ -538,13 +537,14 @@
 
 (def ^:private model->deleted-descendants
   ;; Note that these refer to the table names, not the search-model names.
-  {"core_user"         #{"action" "collection" "document" "measure" "model_index_value" "report_card" "report_dashboard" "segment" "transform"}
-   "model_index"       #{"model_index_value"}
-   "metabase_database" #{"action" "measure" "metabase_table" "model_index_value" "report_card" "segment"}
-   "metabase_table"    #{"action" "measure" "model_index_value" "report_card" "segment"}
-   "document"          #{"action" "model_index_value" "report_card"}
-   "report_card"       #{"action" "model_index_value"}
-   "report_dashboard"  #{"action" "model_index_value" "report_card"}})
+  {"core_user"          #{"action" "collection" "document" "exploration" "measure" "model_index_value" "report_card" "report_dashboard" "segment" "transform"}
+   "model_index"        #{"model_index_value"}
+   "metabase_database"  #{"action" "measure" "metabase_table" "model_index_value" "report_card" "segment" "transform"}
+   "metabase_table"     #{"action" "measure" "model_index_value" "report_card" "segment"}
+   "document"           #{"action" "model_index_value" "report_card"}
+   "exploration"        #{"action" "document" "model_index_value" "report_card"}
+   "report_card"        #{"action" "model_index_value"}
+   "report_dashboard"   #{"action" "model_index_value" "report_card"}})
 
 (deftest search-model-cascade-test
   (is (= model->deleted-descendants
@@ -586,7 +586,7 @@
             (is (= active-after (active-table-after period)))))
         (finally
           (t2/delete! :model/SearchIndexMetadata :version "auto-refresh-test")
-          (#'search.index/delete-obsolete-tables!))))))
+          (search.index/delete-obsolete-tables!))))))
 
 (deftest pending-table-expiry-test
   (when (search/supports-index?)
@@ -618,7 +618,28 @@
             (is (= pending-new (#'search.index/pending-table)))))
         (finally
           (t2/delete! :model/SearchIndexMetadata :version "pending-timeout-test")
-          (#'search.index/delete-obsolete-tables!))))))
+          (search.index/delete-obsolete-tables!))))))
+
+(deftest failed-reindex-drops-orphaned-tables-test
+  (when (search/supports-index?)
+    (binding [search.spec/*testing-only-index-version-hash* "orphan-cleanup-test"]
+      (try
+        (reset! @#'search.index/next-sync-at nil)
+        (search.index/reset-index!)
+        (let [orphan (search.index/gen-table-name)]
+          (search.index/create-table! orphan)
+          (mt/with-dynamic-fn-redefs [search.ingestion/searchable-documents #(throw (ex-info "Simulated connection loss" {}))]
+            (mt/with-log-level [metabase.search.appdb.core :fatal]
+              (is (thrown-with-msg? Exception #"Simulated connection loss"
+                                    (search.engine/reindex! :search.engine/appdb {})))))
+          (testing "the orphan is dropped even though the reindex never reached activation"
+            (is (not (search.index/exists? orphan))))
+          (testing "the active table and the pending table left behind by the failed run are kept"
+            (is (search.index/exists? (search.index/active-table)))
+            (is (search.index/exists? (#'search.index/pending-table)))))
+        (finally
+          (t2/delete! :model/SearchIndexMetadata :version "orphan-cleanup-test")
+          (search.index/delete-obsolete-tables!))))))
 
 (deftest strip-junk-chars-test
   (let [strip @#'search.index/strip-junk-chars]
@@ -787,4 +808,23 @@
               (is (= update-time (t/truncate-to (#'search.index/when-index-created) :millis))))))
         (finally
           (t2/delete! :model/SearchIndexMetadata :version "index-age-test")
-          (#'search.index/delete-obsolete-tables!))))))
+          (search.index/delete-obsolete-tables!))))))
+
+(deftest missing-index-table-does-not-abort-enclosing-transaction-test
+  (when (search/supports-index?)
+    (testing "Handling writes to a missing index table does not abort an enclosing transaction"
+      (search.tu/with-temp-index-table
+        (let [table-name (search.index/active-table)]
+          (#'search.index/drop-table! table-name)
+          (testing "delete!"
+            (t2/with-transaction [_conn]
+              (is (= {"card" 0} (search.engine/delete! :search.engine/appdb "card" [1])))
+              (testing "\nthe enclosing transaction remains usable"
+                (is (true? (t2/exists? :model/User))))))
+          (testing "upsert"
+            (t2/with-transaction [_conn]
+              (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Currently tracked index does not exist"
+                                    (#'search.index/safe-batch-upsert! :active (constantly table-name)
+                                                                       [{:model "card" :model_id "1"}])))
+              (testing "\nthe enclosing transaction remains usable"
+                (is (true? (t2/exists? :model/User)))))))))))

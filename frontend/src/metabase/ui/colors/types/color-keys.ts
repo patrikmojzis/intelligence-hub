@@ -8,6 +8,11 @@ import type { ALL_ACCENT_COLOR_NAMES } from "../constants/accents";
  *
  * Both the light and dark theme must define all of these colors.
  *
+ * Token names follow `[category]-[property]-[variant?]-[state?]`. Parts are
+ * joined with `-`; when a single part is two words we join those words
+ * with `_` so it reads as one unit. E.g. background_surface-brand-strong`
+ * is category `background_surface`, property `brand`, variant `strong`.
+ *
  * @inline
  * @category Theming
  */
@@ -41,17 +46,19 @@ export type MetabaseColorKey =
   | "border-subtle"
   | "brand"
   | "brand-hover"
-  | "bronze"
-  | "copper"
   | "danger"
   | "error"
   | "filter"
   | "focus"
   | "gold"
   | "icon-brand"
+  | "icon-brand-inverse"
   | "icon-disabled"
+  | "icon-disabled-inverse"
   | "icon-primary"
+  | "icon-primary-inverse"
   | "icon-secondary"
+  | "icon-secondary-inverse"
   | "illustration-brand-secondary"
   | "illustration-brand-tertiary"
   | "info"
@@ -62,7 +69,6 @@ export type MetabaseColorKey =
   | "saturated-red"
   | "saturated-yellow"
   | "shadow"
-  | "silver"
   | "success"
   | "success-secondary"
   | "summarize"
@@ -113,10 +119,22 @@ export type MetabaseColorKey =
   | "background_surface-warning-strong"
   | "border-brand"
   | "border-filter"
+  | "border-highlight"
   | "border-neutral"
   | "border-neutral-strong"
   | "border-neutral-strongest"
   | "border-neutral-subtle"
+  | "border-on_dark"
+  | "button-label-on_dark-disabled"
+  | "button-label-on_dark-primary"
+  | "button-label-on_dark-secondary"
+  | "button-on_dark-disabled"
+  | "button-on_dark-primary-default"
+  | "button-on_dark-primary-hover"
+  | "button-on_dark-primary-pressed"
+  | "button-on_dark-secondary-default"
+  | "button-on_dark-secondary-hover"
+  | "button-on_dark-secondary-pressed"
   | "core-blue-saturated"
   | "core-brand"
   | "core-brand-hover"
@@ -140,10 +158,14 @@ export type MetabaseColorKey =
   | "feedback-warning-strong"
   | "illustration-secondary-brand"
   | "illustration-tertiary-brand"
+  | "input-background"
   | "input-focus"
   | "modal-overlay"
   | "shadow-default"
-  | "switch-off"
+  | "switch-checked"
+  | "switch-disabled"
+  | "switch-unchecked"
+  | "switch_thumb-disabled"
   | "text-brand"
   | "text-brand-hover"
   | "text-brand-strong"

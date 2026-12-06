@@ -82,21 +82,21 @@
                                                                :is_published  true})))))
       (testing "Cannot move a published table to a regular collection"
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Tables can only be added to"
-                              (t2/update! :model/Table (:id table) {:collection_id (:id regular)}))))
+                              (t2/update! :model/Table :id (:id table) {:collection_id (:id regular)}))))
       (testing "Can move a table out to no collection"
-        (is (some? (t2/update! :model/Table (:id table) {:collection_id nil})))))))
+        (is (some? (t2/update! :model/Table :id (:id table) {:collection_id nil})))))))
 
 (deftest cannot-update-library-collections
   (mt/with-premium-features #{:library}
     (mt/with-temp [:model/Collection library {:name "Test Library" :type collection/library-collection-type}
                    :model/Collection models {:name "Test Semantic Model Layer" :type collection/library-data-collection-type}
                    :model/Collection metrics {:name "Test Semantic Metrics Layer" :type collection/library-metrics-collection-type}]
-      (with-redefs [collection/library-root-collection? (constantly true)]
+      (mt/with-dynamic-fn-redefs [collection/library-root-collection? (constantly true)]
         (doseq [col [library models metrics]]
           (testing (str "Checking type " (:type col))
             (is (thrown-with-msg? clojure.lang.ExceptionInfo
                                   #"Cannot update properties on a Library collection"
-                                  (t2/update! :model/Collection (:id col) {:name "New Name"})))))))))
+                                  (t2/update! :model/Collection :id (:id col) {:name "New Name"})))))))))
 
 (deftest unpublish-tables-in-archived-collection-test
   (mt/with-premium-features #{:library}
@@ -168,11 +168,11 @@
                                                      :location (str "/" (:id metrics-parent) "/")}]
       (testing "Cannot move a library-data collection into a library-metrics parent"
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Can only add metrics"
-                              (t2/update! :model/Collection (:id data-child)
+                              (t2/update! :model/Collection :id (:id data-child)
                                           {:location (str "/" (:id metrics-parent) "/")}))))
       (testing "Cannot move a library-metrics collection into a library-data parent"
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Can only add tables"
-                              (t2/update! :model/Collection (:id metrics-child)
+                              (t2/update! :model/Collection :id (:id metrics-child)
                                           {:location (str "/" (:id data-parent) "/")}))))
       (testing "Cannot move a library-data collection via API to a library-metrics parent"
         (is (= "Can only add metrics to the 'Metrics' collection"
@@ -196,21 +196,21 @@
                                                      :location (str "/" (:id library-root) "/" (:id metrics-root) "/")}
                    :model/Collection vanilla        {:name "Vanilla Collection" :type nil}]
       (let [vanilla-location (str "/" (:id vanilla) "/")]
-        (with-redefs [collection/library-root-collection? (fn [coll]
-                                                            (contains? #{(:id library-root) (:id data-root) (:id metrics-root)}
-                                                                       (:id coll)))]
+        (mt/with-dynamic-fn-redefs [collection/library-root-collection? (fn [coll]
+                                                                          (contains? #{(:id library-root) (:id data-root) (:id metrics-root)}
+                                                                                     (:id coll)))]
           (testing "Cannot move the Library collection itself into a vanilla collection"
             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot update properties on a Library collection"
-                                  (t2/update! :model/Collection (:id library-root) {:location vanilla-location}))))
+                                  (t2/update! :model/Collection :id (:id library-root) {:location vanilla-location}))))
           (testing "Cannot move a top-level Data collection into a vanilla collection"
             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot update properties on a Library collection"
-                                  (t2/update! :model/Collection (:id data-root) {:location vanilla-location}))))
+                                  (t2/update! :model/Collection :id (:id data-root) {:location vanilla-location}))))
           (testing "Cannot move a top-level Metrics collection into a vanilla collection"
             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot update properties on a Library collection"
-                                  (t2/update! :model/Collection (:id metrics-root) {:location vanilla-location})))))
+                                  (t2/update! :model/Collection :id (:id metrics-root) {:location vanilla-location})))))
         (testing "Cannot move a Data subcollection into a vanilla collection"
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot move a Library collection outside the Library"
-                                (t2/update! :model/Collection (:id data-sub) {:location vanilla-location}))))
+                                (t2/update! :model/Collection :id (:id data-sub) {:location vanilla-location}))))
         (testing "Cannot move a Metrics subcollection into a vanilla collection"
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot move a Library collection outside the Library"
-                                (t2/update! :model/Collection (:id metrics-sub) {:location vanilla-location}))))))))
+                                (t2/update! :model/Collection :id (:id metrics-sub) {:location vanilla-location}))))))))

@@ -3,8 +3,12 @@ import {
   newTracker,
   trackSelfDescribingEvent,
 } from "@snowplow/browser-tracker";
+import { version as reactVersion } from "react";
 
 import type { SdkStoreState } from "embedding-sdk-bundle/store/types";
+import { isEmbedPreviewRequest } from "metabase/embedding/lib/auth/set-embed-preview-header";
+import { EMBEDDING_SDK_CONFIG } from "metabase/embedding-sdk/config";
+import { getSettings } from "metabase/settings";
 import { trackMetaplowEvent } from "metabase/utils/metaplow";
 import type { SimpleEventSchema } from "metabase-types/analytics/event";
 
@@ -69,7 +73,7 @@ export function initSdkTracker({
   sdkAuthMethod = authMethod;
   sdkLocaleUsed = localeUsed;
 
-  const settingValues = store.getState().settings?.values;
+  const settingValues = getSettings(store.getState());
   sdkMetaplowEnabled = !!settingValues?.["metaplow-tracking-enabled"];
 
   newTracker(SDK_TRACKER_NAME, metabaseInstanceUrl, {
@@ -103,6 +107,25 @@ export function getSdkLocaleUsed(): boolean {
   return sdkLocaleUsed;
 }
 
+export function getHostReactVersion(): string {
+  // `undefined` would get removed by the serialization,
+  // explicit `unknown` to differentiate old data from real unknown
+  return reactVersion ?? "unknown";
+}
+
+type SdkClientHeader =
+  (typeof EMBEDDING_SDK_CONFIG)["metabaseClientRequestHeader"];
+
+export type SdkClient = SdkClientHeader | `${SdkClientHeader}-preview`;
+
+// Same value the backend records as embedding_client for SDK requests,
+// including the -preview suffix added when the preview header is sent
+// (not all clients have a `-preview` variant, but the type allows for it).
+export function getSdkClient(): SdkClient {
+  const client = EMBEDDING_SDK_CONFIG.metabaseClientRequestHeader;
+  return isEmbedPreviewRequest() ? `${client}-preview` : client;
+}
+
 // Attaches the instance context to every SDK event. Omits userId — unlike the
 // main-app tracker, SDK component usage is tracked at instance granularity;
 // the analytics-uuid already identifies the account.
@@ -113,7 +136,7 @@ function createSdkInstanceContextPlugin(store: {
     contexts(): SelfDescribingJson[] {
       // Settings are guaranteed present: initSdkTracker is only called after
       // isTrackingEnabled, which requires anon-tracking-enabled to be loaded.
-      const settings = store.getState().settings?.values;
+      const settings = getSettings(store.getState());
       const version = settings?.["version"] ?? {};
 
       return [
@@ -122,7 +145,7 @@ function createSdkInstanceContextPlugin(store: {
           data: {
             id: settings?.["analytics-uuid"],
             version: {
-              tag: (version as { tag?: string }).tag,
+              tag: version.tag,
             },
             created_at: settings?.["instance-creation"],
             token_features: settings?.["token-features"],

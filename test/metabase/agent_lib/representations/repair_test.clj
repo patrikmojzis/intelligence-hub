@@ -1,13 +1,18 @@
 (ns metabase.agent-lib.representations.repair-test
   "Tests for the LLM-input repair pass."
   (:require
+   [clojure.string :as str]
    [clojure.test :refer [deftest is testing]]
    [clojure.test.check.clojure-test :refer [defspec]]
    [clojure.test.check.generators :as gen]
    [clojure.test.check.properties :as prop]
    [metabase.agent-lib.representations :as repr]
    [metabase.agent-lib.representations.repair :as repair]
-   [metabase.lib.test-util :as lib.tu]))
+   [metabase.agent-lib.representations.resolve :as repr.resolve]
+   [metabase.lib.test-util :as lib.tu]
+   [metabase.models.serialization.resolve :as serdes.resolve]
+   [metabase.models.serialization.resolve.mp :as resolve.mp]
+   [metabase.test :as mt]))
 
 (set! *warn-on-reflection* true)
 
@@ -916,7 +921,7 @@
                               "source-table" ["Sample" "PUBLIC" "ORDERS"]
                               "joins"        [join]}]}
           output (repair/repair trivial-mp input)]
-      (is (= [field] (get-in output ["stages" 0 "joins" 0 "fields"])))))
+      (is (= [(assoc-in field [1 "join-alias"] "P")] (get-in output ["stages" 0 "joins" 0 "fields"])))))
   (testing "join `fields:` enum value (\"all\" / \"none\") is left alone"
     (doseq [enum-value ["all" "none"]]
       (let [stage {"lib/type"     "mbql.stage/mbql"
@@ -1862,13 +1867,17 @@
       (is (not (contains? opts "base-type"))))))
 
 (deftest ^:parallel cross-stage-field-type-unknown-column-name-test
-  (testing "If the referenced name isn't produced by the previous stage, leave the clause
-           alone (the resolver will surface :unknown-column or similar with a better message)."
+  (testing "A cross-stage ref to a name no previous stage produces raises an :agent-error?
+           that names the bad column and lists the valid ones, rather than passing a typeless
+           ref through into a non-runnable query."
     (let [q (assoc-in multi-stage-base-query
                       ["stages" 1 "filters" 0 2 2] "no_such_column")
-          out (repair/repair mp-fks q)
-          opts (get-in out ["stages" 1 "filters" 0 2 1])]
-      (is (not (contains? opts "base-type"))))))
+          e (try (repair/repair mp-fks q) nil (catch clojure.lang.ExceptionInfo ex ex))]
+      (is (some? e))
+      (is (true? (:agent-error? (ex-data e))))
+      (is (= :unresolved-cross-stage-field (:error (ex-data e))))
+      (is (= ["ID" "count"] (:available (ex-data e))))
+      (is (re-find #"no_such_column" (ex-message e))))))
 
 (deftest ^:parallel cross-stage-field-type-strips-surrounding-double-quotes-test
   (testing (str "BOT-1587: when the LLM quotes a cross-stage column name like a SQL identifier\n"
@@ -1887,17 +1896,16 @@
         (is (= "type/Integer" (get opts "base-type")))
         (is (= "type/Integer" (get opts "effective-type")))))))
 
-(deftest ^:parallel cross-stage-field-type-unmatched-quoted-name-left-alone-test
+(deftest ^:parallel cross-stage-field-type-unmatched-quoted-name-raises-test
   (testing (str "Quote-stripping only rewrites when the stripped name matches a real column.\n"
-                "A quoted name whose stripped form still isn't produced by the previous stage is\n"
-                "left verbatim (the resolver surfaces the real error with a better message).")
-    (let [q   (assoc-in multi-stage-base-query
-                        ["stages" 1 "filters" 0 2 2] "\"no_such_column\"")
-          out (repair/repair mp-fks q)
-          field-clause (get-in out ["stages" 1 "filters" 0 2])
-          opts (nth field-clause 1)]
-      (is (= "\"no_such_column\"" (nth field-clause 2)) "name left untouched")
-      (is (not (contains? opts "base-type"))))))
+                "A quoted name whose stripped form still isn't produced by the previous stage\n"
+                "raises an :agent-error? listing the valid columns.")
+    (let [q (assoc-in multi-stage-base-query
+                      ["stages" 1 "filters" 0 2 2] "\"no_such_column\"")
+          e (try (repair/repair mp-fks q) nil (catch clojure.lang.ExceptionInfo ex ex))]
+      (is (some? e))
+      (is (true? (:agent-error? (ex-data e))))
+      (is (= ["ID" "count"] (:available (ex-data e)))))))
 
 (deftest ^:parallel cross-stage-field-type-idempotent-test
   (testing "cross-stage field-type inference is idempotent"
@@ -1933,24 +1941,56 @@
         (is (contains? (nth field-clause 1) "base-type")))
       (testing "idempotent"
         (is (= out (repair/repair mp-fks out))))))
-  (testing "a loose key matching no real column is left untouched for the resolver"
-    (let [out (repair/repair mp-fks
-                             (assoc-in multi-stage-base-query
-                                       ["stages" 1 "filters" 0 2 2] "totally-unknown"))]
-      (is (= "totally-unknown" (get-in out ["stages" 1 "filters" 0 2 2])))))
-  (testing "a loose key colliding with two columns is left for the resolver (the hits>1 guard)"
-    ;; `normalize-col-key` folds case and hyphen/space to underscore, so `Count Where` and
-    ;; `count-where` both normalize to `count_where`. Real lib output names don't collide like this,
-    ;; so exercise the guard directly on the private matcher.
+  (testing "a loose key matching no real column raises an :agent-error? listing valid names"
+    (let [e (try (repair/repair mp-fks
+                                (assoc-in multi-stage-base-query
+                                          ["stages" 1 "filters" 0 2 2] "totally-unknown"))
+                 nil (catch clojure.lang.ExceptionInfo ex ex))]
+      (is (some? e))
+      (is (true? (:agent-error? (ex-data e))))
+      (is (= ["ID" "count"] (:available (ex-data e))))))
+  (testing "a loose key colliding with two columns is left unmatched (the hits>1 guard)"
+    ;; `normalize-col-key` folds case and hyphen/space to underscore, so both descriptors'
+    ;; names AND display-names collide on `count_where`; neither the name nor the display-name
+    ;; layer can pick a single column, so the matcher returns nil. Real lib output names don't
+    ;; collide like this, so exercise the guard directly on the private matcher.
     (is (nil? (#'repair/match-cross-stage-column
-               {"Count Where" {"base-type" "type/Integer"}
-                "count-where" {"base-type" "type/Integer"}}
+               [{:name "Count Where" :display-name "Count Where" :types {"base-type" "type/Integer"}}
+                {:name "count-where" :display-name "count-where" :types {"base-type" "type/Integer"}}]
                "count_where")))
     (testing "but a single loose hit still resolves"
       (is (= ["count_where" {"base-type" "type/Integer"}]
              (#'repair/match-cross-stage-column
-              {"count_where" {"base-type" "type/Integer"}}
+              [{:name "count_where" :display-name "Count Where" :types {"base-type" "type/Integer"}}]
               "Count-Where"))))))
+
+(deftest ^:parallel cross-stage-field-type-recovers-display-name-test
+  (testing (str "BOT-1442: a cross-stage ref written with an aggregation column's UI display\n"
+                "label (`Max of ID`) instead of its machine name (`max`) is recovered - the ref\n"
+                "is rewritten to the machine name and `base-type` stamped - so the query stays\n"
+                "runnable instead of silently breaking the notebook editor.")
+    (let [stage0 {"lib/type"     "mbql.stage/mbql"
+                  "source-table" ["Sample" "PUBLIC" "ORDERS"]
+                  "aggregation"  [["max" {} ["field" {} ["Sample" "PUBLIC" "ORDERS" "ID"]]]]
+                  "breakout"     [["field" {} ["Sample" "PUBLIC" "ORDERS" "PRODUCT_ID"]]]}]
+      (doseq [label ["Max of ID"   ; exact display label
+                     "max of id"]] ; folded variant, mirroring the Cynthia ref's casing
+        (testing (str "ref written as " (pr-str label))
+          (let [q   {"lib/type" "mbql/query"
+                     "database" "Sample"
+                     "stages"   [stage0
+                                 {"lib/type"    "mbql.stage/mbql"
+                                  "breakout"    [["field" {} label]]
+                                  "aggregation" [["count" {}]]}]}
+                out          (repair/repair mp-fks q)
+                field-clause (get-in out ["stages" 1 "breakout" 0])
+                opts         (nth field-clause 1)]
+            (testing "the display label is rewritten to the machine name"
+              (is (= "max" (nth field-clause 2))))
+            (testing "base-type is stamped so the ref is schema-valid"
+              (is (= "type/Integer" (get opts "base-type"))))
+            (testing "idempotent"
+              (is (= out (repair/repair mp-fks out))))))))))
 
 (deftest ^:parallel cross-stage-field-type-end-to-end-resolve-test
   (testing (str "End-to-end: a multi-stage YAML with a stage-1 cross-stage ref lacking\n"
@@ -3010,3 +3050,531 @@
     (let [bug  ["contains" {} ["field" {} ["S" "P" "T" "C"]] "x" {"case-sensitive" false}]
           once (repair/repair trivial-mp bug)]
       (is (= once (repair/repair trivial-mp once))))))
+
+;;; ============================================================
+;;; Pass 4.7 - join-alias field refs (BOT-2222)
+;;; ============================================================
+
+(def ^:private first-orders-card-eid "aBc123_456DefGhI789_K")
+(def ^:private native-orders-card-eid "nAt123_456DefGhI789_K")
+
+(def ^:private mp-orders-with-cards
+  "ORDERS, PEOPLE (whose `ID` shares its name with ORDERS'), an MBQL card returning each user's first
+  order date (`USER_ID`, `min`), and a native card returning `USER_ID` and `CREATED_AT` without field
+  ids."
+  (lib.tu/mock-metadata-provider
+   {:database {:id 1 :name "Sample"}
+    :tables   [{:id 10 :name "ORDERS" :schema "PUBLIC" :db-id 1}
+               {:id 20 :name "PEOPLE" :schema "PUBLIC" :db-id 1}]
+    :fields   [{:id 100 :name "ID"         :table-id 10 :base-type :type/Integer}
+               {:id 101 :name "TOTAL"      :table-id 10 :base-type :type/Float}
+               {:id 102 :name "USER_ID"    :table-id 10 :base-type :type/Integer}
+               {:id 103 :name "CREATED_AT" :table-id 10 :base-type :type/Date}
+               {:id 200 :name "ID"         :table-id 20 :base-type :type/Integer}]
+    :cards    [{:id              500
+                :name            "First orders"
+                :database-id     1
+                :type            :question
+                :entity-id       first-orders-card-eid
+                :dataset-query   {:lib/type :mbql/query
+                                  :database 1
+                                  :stages   [{:lib/type :mbql.stage/mbql :source-table 10}]}
+                :result-metadata [{:name "USER_ID" :id 102 :base-type :type/Integer}
+                                  {:name "min" :base-type :type/Date}]}
+               {:id              501
+                :name            "Native first orders"
+                :database-id     1
+                :type            :question
+                :entity-id       native-orders-card-eid
+                :dataset-query   {:lib/type :mbql/query
+                                  :database 1
+                                  :stages   [{:lib/type :mbql.stage/native :native "SELECT 1"}]}
+                :result-metadata [{:name "USER_ID" :base-type :type/Integer}
+                                  {:name "CREATED_AT" :base-type :type/Date}]}]}))
+
+(def ^:private card-content-store
+  (let [cards [{:id 500 :database_id 1 :entity_id first-orders-card-eid}
+               {:id 501 :database_id 1 :entity_id native-orders-card-eid}]]
+    (reify resolve.mp/ContentStore
+      (card-by-entity-id    [_ eid] (some #(when (= eid (:entity_id %)) %) cards))
+      (measure-by-entity-id [_ _] nil)
+      (segment-by-entity-id [_ _] nil)
+      (card-by-id           [_ id] (some #(when (= id (:id %)) %) cards))
+      (measure-by-id        [_ _] nil)
+      (segment-by-id        [_ _] nil))))
+
+(def ^:private orders ["Sample" "PUBLIC" "ORDERS"])
+
+(defn- orders-col [column] ["field" {} (conj orders column)])
+
+(defn- join-ref [alias target] ["field" {"join-alias" alias} target])
+
+(defn- typed [field-ref type-name] (assoc-in field-ref [1 "base-type"] type-name))
+
+(defn- stage [m] (merge {"lib/type" "mbql.stage/mbql"} m))
+
+(defn- orders-stage [m] (stage (merge {"source-table" orders} m)))
+
+(def ^:private first-orders-stage
+  "Each user's first order date: returns `USER_ID` and `min`."
+  (orders-stage {"aggregation" [["min" {} (orders-col "CREATED_AT")]]
+                 "breakout"    [(orders-col "USER_ID")]}))
+
+(defn- join
+  "A left join over `stages`, on `lhs` (default ORDERS.USER_ID) = the join's `USER_ID` by path."
+  [alias stages & {:keys [lhs] :or {lhs (orders-col "USER_ID")}}]
+  {"alias"      alias
+   "strategy"   "left-join"
+   "stages"     stages
+   "conditions" [["=" {} lhs (join-ref alias (conj orders "USER_ID"))]]})
+
+(defn- query [& stages] {"lib/type" "mbql/query" "database" "Sample" "stages" (vec stages)})
+
+(defn- repair* [q] (repair/repair mp-orders-with-cards q card-content-store))
+
+(defn- repair-error
+  "The ex-data of the error `q`'s repair raises, plus its `:message`; nil when repair succeeds."
+  [q]
+  (try (repair* q) nil
+       (catch clojure.lang.ExceptionInfo e (assoc (ex-data e) :message (ex-message e)))))
+
+(defn- join-problems
+  "`[stage join-alias columns]` per problem in the join-alias error `q`'s repair raises, or nil."
+  [q]
+  (let [e (repair-error q)]
+    (when (= :unresolved-join-alias-field (:error e))
+      (mapv (juxt :stage :join-alias :columns) (:problems e)))))
+
+(defn- base-type [field-ref] (get-in field-ref [1 "base-type"]))
+
+(def ^:private first-order-query
+  "Refs `First`'s `min` by name from every clause that can carry one."
+  (let [min-ref (join-ref "First" "min")]
+    (query (orders-stage {"joins"       [(join "First" [first-orders-stage])]
+                          "expressions" [["=" {"lib/expression-name" "First order?"} (orders-col "CREATED_AT") min-ref]]
+                          "breakout"    [min-ref]
+                          "aggregation" [["max" {} min-ref]]
+                          "filters"     [["not-null" {} min-ref]]
+                          "order-by"    [["asc" {} min-ref]]}))))
+
+(deftest ^:parallel join-alias-field-type-happy-path-test
+  (let [decoy-stages [(orders-stage {"filters" [["not-null" {} (join-ref "First" "min")]]})]
+        q            (-> first-order-query
+                         (assoc-in ["stages" 0 "joins" 0 "conditions" 0 3] (join-ref "First" "USER_ID"))
+                         (update-in ["stages" 0 "joins"] conj (join "Decoy" decoy-stages)))
+        out          (get-in (repair* q) ["stages" 0])]
+    (doseq [path [["expressions" 0 3] ["breakout" 0] ["aggregation" 0 2] ["filters" 0 2] ["order-by" 0 2]]]
+      (testing (str "the ref in " (first path) " is typed from the join")
+        (is (= ["field" {"join-alias" "First" "base-type" "type/Date" "effective-type" "type/Date"} "min"]
+               (get-in out path)))))
+    (testing "a by-name ref in the join's conditions is typed"
+      (is (= "type/Integer" (base-type (get-in out ["joins" 0 "conditions" 0 3])))))
+    (testing "a ref with the same alias inside a join's own stages is left alone"
+      (is (= decoy-stages (get-in out ["joins" 1 "stages"]))))))
+
+(deftest ^:parallel join-alias-field-type-recovers-display-name-test
+  (let [q (query (orders-stage {"joins"   [(join "First" [first-orders-stage])]
+                                "filters" [["not-null" {} (join-ref "First" "Min of Created At")]]}))]
+    (is (= ["field" {"join-alias" "First" "base-type" "type/Date" "effective-type" "type/Date"} "min"]
+           (get-in (repair* q) ["stages" 0 "filters" 0 2])))))
+
+(deftest ^:parallel join-alias-field-type-source-card-join-test
+  (let [q (query (orders-stage {"joins"   [(join "Card" [(stage {"source-card" first-orders-card-eid})])]
+                                "filters" [["not-null" {} (join-ref "Card" "min")]]}))]
+    (is (= "type/Date" (base-type (get-in (repair* q) ["stages" 0 "filters" 0 2]))))))
+
+(def ^:private min-total-by-user-stage
+  "Returns `USER_ID` and a Float `min`, which a Date `min` from a join must not be confused with."
+  (orders-stage {"aggregation" [["min" {} (orders-col "TOTAL")]]
+                 "breakout"    [(orders-col "USER_ID")]}))
+
+(def ^:private user-id-by-name ["field" {} "USER_ID"])
+
+(deftest ^:parallel join-alias-field-type-scoped-to-the-stage-with-the-join-test
+  (let [joined-here (query min-total-by-user-stage
+                           (stage {"joins"   [(join "First" [first-orders-stage] :lhs user-id-by-name)]
+                                   "filters" [["not-null" {} (join-ref "First" "min")]]}))
+        joined-before (fn [column]
+                        (query (orders-stage {"joins" [(assoc (join "First" [first-orders-stage]) "fields" "all")]})
+                               (stage {"filters" [["not-null" {} (join-ref "First" column)]]})))]
+    (testing "a ref through a join on its own stage is typed from that join, not the previous stage's same-named column"
+      (is (= "type/Date" (base-type (get-in (repair* joined-here) ["stages" 1 "filters" 0 2])))))
+    (testing "a ref through an alias no join on its stage has is typed from the previous stage"
+      (is (= "type/Date" (base-type (get-in (repair* (joined-before "min")) ["stages" 1 "filters" 0 2])))))
+    (testing "a bad name through an alias no join on its stage has raises the cross-stage error, not the join error"
+      (is (= :unresolved-cross-stage-field (:error (repair-error (joined-before "nope"))))))))
+
+(deftest ^:parallel join-alias-field-type-unresolvable-join-is-skipped-test
+  (let [min-ref (join-ref "Broken" "min")
+        q       (query min-total-by-user-stage
+                       (stage {"joins"   [(join "Broken" [(stage {"source-table" ["Sample" "PUBLIC" "NOPE"]})]
+                                                :lhs user-id-by-name)]
+                               "filters" [["not-null" {} min-ref]]}))]
+    (testing "the ref isn't typed from the previous stage's same-named column, and nothing is raised"
+      (is (= min-ref (get-in (repair* q) ["stages" 1 "filters" 0 2]))))))
+
+(deftest ^:parallel join-stages-field-types-test
+  (let [two-stage (fn [column] [first-orders-stage (stage {"filters" [["not-null" {} ["field" {} column]]]})])
+        joined    (fn [join-stages field-ref] (query (orders-stage {"joins"   [(join "Two" join-stages)]
+                                                                    "filters" [["not-null" {} field-ref]]})))]
+    (testing "a by-name ref in a join's second stage is typed, so a ref to the join's column is too"
+      (let [out (repair* (joined (two-stage "min") (join-ref "Two" "min")))]
+        (is (= "type/Date" (base-type (get-in out ["stages" 0 "joins" 0 "stages" 1 "filters" 0 2]))))
+        (is (= "type/Date" (base-type (get-in out ["stages" 0 "filters" 0 2]))))
+        (is (= out (repair* out)))))
+    (testing "a by-name ref to a nested join's column is typed, and so is the ref to the outer join"
+      (let [inner (orders-stage {"joins"   [(join "First" [first-orders-stage])]
+                                 "filters" [["not-null" {} (join-ref "First" "min")]]})
+            out   (repair* (query (orders-stage {"joins"   [(join "Outer" [inner])]
+                                                 "filters" [["not-null" {} (join-ref "Outer" "TOTAL")]]})))]
+        (is (= "type/Date" (base-type (get-in out ["stages" 0 "joins" 0 "stages" 0 "filters" 0 2]))))
+        (is (= "type/Float" (base-type (get-in out ["stages" 0 "filters" 0 2]))))))
+    (testing "a bad name inside a join is reported with the join it is in"
+      (let [e (repair-error (joined (two-stage "nope") (join-ref "Two" "min")))]
+        (is (=? {:error      :unresolved-cross-stage-field
+                 :join-alias "Two"
+                 :join-stage 0
+                 :stage      1}
+                e))
+        (is (str/starts-with? (:message e) "In join \"Two\" of stage 0: No column named \"nope\""))))
+    (testing "a bad name inside a join with no alias is reported as being in such a join"
+      (let [no-alias (-> (join "Two" (two-stage "nope")) (dissoc "alias") (assoc "conditions" []))]
+        (is (str/starts-with? (:message (repair-error (query (orders-stage {"joins" [no-alias]}))))
+                              "In a join with no alias in stage 0: No column named \"nope\""))))))
+
+(deftest ^:parallel join-fields-ref-without-alias-test
+  (let [fields-query (fn [previous-stage fields]
+                       (query previous-stage
+                              (stage {"joins" [(assoc (join "First" [first-orders-stage] :lhs user-id-by-name)
+                                                      "fields" fields)]})))
+        join-fields  (fn [previous-stage fields]
+                       (get-in (repair* (fields-query previous-stage fields)) ["stages" 1 "joins" 0 "fields"]))]
+    (testing "a by-name ref in a join's fields gets the join's alias and is typed from the join"
+      (is (= [["field" {"join-alias" "First", "base-type" "type/Date", "effective-type" "type/Date"} "min"]]
+             (join-fields min-total-by-user-stage [["field" {} "min"]]))))
+    (testing "the previous stage not having the column doesn't matter"
+      (is (= "type/Date"
+             (base-type (first (join-fields (orders-stage {"aggregation" [["count" {}]]
+                                                           "breakout"    [(orders-col "USER_ID")]})
+                                            [["field" {} "min"]]))))))
+    (testing "a path ref in a join's fields gets the join's alias too"
+      (is (= [(assoc-in (orders-col "USER_ID") [1 "join-alias"] "First")]
+             (join-fields min-total-by-user-stage [(orders-col "USER_ID")]))))
+    (testing "a path ref there to a column the grouped join doesn't return is reported"
+      (is (= [[1 "First" ["ORDERS.TOTAL"]]]
+             (join-problems (fields-query min-total-by-user-stage [(orders-col "TOTAL")])))))))
+
+(deftest ^:parallel alias-less-join-fields-left-for-validation-test
+  (let [fields-of (fn [column]
+                    (let [no-alias {"strategy"   "left-join"
+                                    "stages"     [first-orders-stage]
+                                    "conditions" [["=" {} user-id-by-name (orders-col "USER_ID")]]
+                                    "fields"     [["field" {} column]]}]
+                      (get-in (repair* (query (orders-stage {"aggregation" [["count" {}]]
+                                                             "breakout"    [(orders-col "USER_ID")]})
+                                              (stage {"joins" [no-alias]})))
+                              ["stages" 1 "joins" 0 "fields"])))]
+    (testing "a by-name ref in an alias-less join's fields stays untyped, whether or not the previous stage has it"
+      (doseq [column ["count" "min"]]
+        (is (= [["field" {} column]] (fields-of column)))))))
+
+(def ^:private prev-joined-stage
+  "Orders with a `Prev` join of each user's first order, returning all its columns."
+  (orders-stage {"joins" [(assoc (join "Prev" [first-orders-stage]) "fields" "all")]}))
+
+(deftest ^:parallel previous-stage-ref-in-join-condition-test
+  (let [joined-on (fn [lhs] (query first-orders-stage (stage {"joins" [(join "First" [first-orders-stage] :lhs lhs)]})))]
+    (testing "a by-name ref to the previous stage in a join's conditions is typed from that stage"
+      (is (= "type/Integer"
+             (base-type (get-in (repair* (joined-on ["field" {} "USER_ID"])) ["stages" 1 "joins" 0 "conditions" 0 2])))))
+    (testing "a bad name there raises the cross-stage error"
+      (is (=? {:error :unresolved-cross-stage-field, :clause ["field" {} "nope"]}
+              (repair-error (joined-on ["field" {} "nope"])))))
+    (testing "a ref there through a join alias the previous stage doesn't have is left for validation"
+      (doseq [column ["USER_ID" "nope"]
+              :let   [field-ref ["field" {"join-alias" "first"} column]]]
+        (is (= field-ref (get-in (repair* (joined-on field-ref)) ["stages" 1 "joins" 0 "conditions" 0 2])))))
+    (let [prev-joined-on (fn [lhs]
+                           (query prev-joined-stage (stage {"joins" [(join "First" [first-orders-stage] :lhs lhs)]})))]
+      (testing "a ref there through a join of the previous stage is typed from that stage"
+        (is (= "type/Date"
+               (base-type (get-in (repair* (prev-joined-on ["field" {"join-alias" "Prev"} "min"]))
+                                  ["stages" 1 "joins" 0 "conditions" 0 2])))))
+      (testing "a ref there through that join to a column the previous stage deduplicates is typed from the join"
+        (is (= "type/Integer"
+               (base-type (get-in (repair* (prev-joined-on ["field" {"join-alias" "Prev"} "USER_ID"]))
+                                  ["stages" 1 "joins" 0 "conditions" 0 2])))))
+      (testing "a ref there through that join to a column only outside it raises the cross-stage error"
+        (let [e (repair-error (prev-joined-on ["field" {"join-alias" "Prev"} "TOTAL"]))]
+          (is (=? {:error     :unresolved-cross-stage-field
+                   :clause    ["field" {"join-alias" "Prev"} "TOTAL"]
+                   :available ["USER_ID_2" "min"]}
+                  e))
+          (is (str/starts-with? (:message e) "No column named \"TOTAL\" from join \"Prev\" is available")))))))
+
+(deftest ^:parallel previous-stage-join-alias-ref-test
+  (let [filtered-on (fn [field-ref] (query prev-joined-stage (stage {"filters" [["not-null" {} field-ref]]})))]
+    (testing "a ref through a join of the previous stage is typed from that join's columns"
+      (is (= "type/Date"
+             (base-type (get-in (repair* (filtered-on ["field" {"join-alias" "Prev"} "min"]))
+                                ["stages" 1 "filters" 0 2])))))
+    (testing "a ref through that join to a column only outside it raises the cross-stage error"
+      (is (=? {:error :unresolved-cross-stage-field, :clause ["field" {"join-alias" "Prev"} "TOTAL"]}
+              (repair-error (filtered-on ["field" {"join-alias" "Prev"} "TOTAL"])))))))
+
+(deftest ^:parallel previous-stage-join-alias-deduplicated-aggregation-test
+  (let [min-ref (join-ref "Prev" "min")
+        q       (query min-total-by-user-stage
+                       (stage {"joins" [(assoc (join "Prev" [first-orders-stage] :lhs user-id-by-name)
+                                               "fields" "all")]})
+                       (stage {"filters" [["not-null" {} min-ref]]
+                               "joins"   [(assoc-in (join "Next" [first-orders-stage] :lhs min-ref)
+                                                    ["conditions" 0 3] (join-ref "Next" "min"))]}))
+        out     (repair* q)]
+    (testing "a deduplicated join column is typed through its alias in filters and join conditions"
+      (doseq [path [["filters" 0 2] ["joins" 0 "conditions" 0 2]]]
+        (is (=? (typed min-ref "type/Date")
+                (get-in out (into ["stages" 2] path))))))
+    (testing "a quoted name is unquoted without adding the join prefix to the ref"
+      (is (= out (repair* (assoc-in q ["stages" 2 "filters" 0 2 2] "\"min\"")))))
+    (is (= out (repair* out)))))
+
+(deftest ^:parallel previous-stage-join-alias-deduplicated-loose-name-test
+  (let [q   (query min-total-by-user-stage
+                   (stage {"joins" [(assoc (join "Prev" [first-orders-stage] :lhs user-id-by-name) "fields" "all")]})
+                   (stage {"filters" [["not-null" {} (join-ref "Prev" "Min")]]}))
+        out (repair* q)]
+    (testing "a loosely spelled ref to a deduplicated join column matches the name after the join prefix"
+      (is (=? (typed (join-ref "Prev" "min") "type/Date") (get-in out ["stages" 2 "filters" 0 2]))))
+    (is (= out (repair* out)))))
+
+(deftest ^:parallel previous-stage-join-alias-prefixed-name-precedence-test
+  (let [joined (update first-orders-stage "aggregation" conj ["max" {"name" "min_2"} (orders-col "TOTAL")])
+        q      (query min-total-by-user-stage
+                      (stage {"joins" [(assoc (join "Prev" [joined] :lhs user-id-by-name) "fields" "all")]})
+                      (stage {"filters" [["not-null" {} (join-ref "Prev" "min_2")]]}))]
+    (testing "the joined min_2 is a Float, even though the joined Date min is deduplicated to min_2"
+      (is (= "type/Float" (base-type (get-in (repair* q) ["stages" 2 "filters" 0 2])))))
+    (testing "a loose spelling of min_2 also finds the Float"
+      (doseq [column-name ["Min_2" "MIN-2"]
+              :let        [loose (assoc-in q ["stages" 2 "filters" 0 2 2] column-name)]]
+        (is (=? (typed (join-ref "Prev" "min_2") "type/Float")
+                (get-in (repair* loose) ["stages" 2 "filters" 0 2])))))))
+
+(deftest ^:parallel previous-stage-join-alias-display-name-collision-test
+  (let [joined (update first-orders-stage "aggregation" conj ["max" {"name" "min_2"} (orders-col "TOTAL")])]
+    (doseq [column-name ["Min of Created At" "min-of-created-at"]]
+      (let [q   (query min-total-by-user-stage
+                       (stage {"joins" [(assoc (join "Prev" [joined] :lhs user-id-by-name) "fields" "all")]})
+                       (stage {"filters" [["not-null" {} (join-ref "Prev" column-name)]]}))
+            out (repair* q)]
+        (is (=? (typed (join-ref "Prev" "min") "type/Date") (get-in out ["stages" 2 "filters" 0 2])))
+        (is (= out (repair* out)))))))
+
+(deftest ^:parallel previous-stage-join-alias-custom-display-name-test
+  (let [joined (assoc-in prev-joined-stage ["joins" 0 "stages" 0 "breakout" 0 1 "display-name"] "Account key")
+        q      (query joined (stage {"filters" [["not-null" {} (join-ref "Prev" "USER_ID")]]}))]
+    (is (= "type/Integer" (base-type (get-in (repair* q) ["stages" 1 "filters" 0 2]))))))
+
+(deftest ^:parallel previous-stage-join-alias-nested-column-test
+  (let [self-joined [(orders-stage {"joins" [(assoc (join "Self" [(orders-stage {})]) "fields" "all")]})]
+        field-ref   (join-ref "Outer" "Self__TOTAL")
+        q           (query (orders-stage {"joins" [(assoc (join "Outer" self-joined) "fields" "all")]})
+                           (stage {"filters" [["not-null" {} field-ref]]}))
+        out         (repair* q)]
+    (is (=? (typed field-ref "type/Float")
+            (get-in out ["stages" 1 "filters" 0 2])))
+    (is (= out (repair* out)))))
+
+(deftest ^:parallel unresolved-cross-stage-ref-with-no-columns-test
+  (testing "a ref without a join alias is reported when the previous stage returns no columns"
+    (is (= ["field" {} "nope"]
+           (#'repair/first-unresolved-cross-stage-ref {"filters" [["not-null" {} ["field" {} "nope"]]]} [])))))
+
+(deftest ^:parallel join-alias-field-type-runs-before-cross-stage-inference-test
+  (testing "a stage carrying a join-alias ref still resolves as the next stage's prefix"
+    (let [out (repair* (query (orders-stage {"joins"       [(join "First" [first-orders-stage])]
+                                             "aggregation" [["count" {}]]
+                                             "breakout"    [(join-ref "First" "min")]})
+                              (stage {"filters" [[">" {} ["field" {} "count"] 1]]})))]
+      (is (= "type/Date" (base-type (get-in out ["stages" 0 "breakout" 0]))))
+      (is (= "type/Integer" (base-type (get-in out ["stages" 1 "filters" 0 2])))))))
+
+(deftest join-alias-field-type-resolves-each-join-at-most-once-test
+  (let [resolutions (fn [join-stages q]
+                      (let [calls   (atom 0)
+                            resolve (mt/original-fn #'repr.resolve/resolve-query)]
+                        (mt/with-dynamic-fn-redefs [repr.resolve/resolve-query (fn [mp query store]
+                                                                                 (when (= join-stages (get query "stages"))
+                                                                                   (swap! calls inc))
+                                                                                 (resolve mp query store))]
+                          (repair* q))
+                        @calls))]
+    (testing "a join named only by already-typed by-name refs is resolved once, to check them"
+      (is (= 1 (resolutions [first-orders-stage]
+                            (query (orders-stage {"joins"   [(-> (join "First" [first-orders-stage])
+                                                                 (assoc-in ["conditions" 0 3] (typed (join-ref "First" "USER_ID") "type/Integer")))]
+                                                  "filters" [["not-null" {} (typed (join-ref "First" "min") "type/Date")]]}))))))
+    (testing "a grouped join named by both by-name and path refs is resolved once"
+      (is (= 1 (resolutions [first-orders-stage] first-order-query))))
+    (testing "a path ref into a plain table join doesn't resolve it"
+      (is (zero? (resolutions [(orders-stage {})]
+                              (query (orders-stage {"joins"   [(join "Plain" [(orders-stage {})])]
+                                                    "filters" [["not-null" {} (join-ref "Plain" (conj orders "TOTAL"))]]}))))))))
+
+(def ^:private people ["Sample" "PUBLIC" "PEOPLE"])
+
+(def ^:private people-id (conj people "ID"))
+
+(def ^:private plain-join (join "Plain" [(orders-stage {})]))
+
+(defn- plain-filtering [target]
+  (query (orders-stage {"joins"   [plain-join]
+                        "filters" [["not-null" {} (join-ref "Plain" target)]]})))
+
+(defn- advice-flags
+  "The flags set on each problem in the join-alias error `q`'s repair raises, which pick the advice in its message."
+  [q]
+  (mapv #(set (filter % [:named? :plain? :other-table? :other-table-in-fields?])) (:problems (repair-error q))))
+
+(defn- plain-join-fields [target]
+  (query (orders-stage {"joins" [(assoc plain-join "fields" [["field" {} target]])]})))
+
+(deftest ^:parallel plain-table-join-other-table-path-ref-test
+  (testing "a path ref through a plain table join to another table's column of the same name raises"
+    (is (= [[0 "Plain" ["PEOPLE.ID"]]] (join-problems (plain-filtering people-id)))))
+  (testing "a path ref there in the join's own fields raises too"
+    (is (= [[0 "Plain" ["PEOPLE.ID"]]] (join-problems (plain-join-fields people-id)))))
+  (testing "a path ref to the joined table's own column is accepted"
+    (is (nil? (repair-error (plain-filtering (conj orders "ID"))))))
+  (testing "a path ref to a column of a join nested in the joined stage is accepted"
+    (let [inner (assoc (join "People" [(stage {"source-table" people})])
+                       "conditions" [["=" {} (orders-col "USER_ID") (join-ref "People" people-id)]]
+                       "fields"     "all")
+          outer (join "Outer" [(orders-stage {"joins" [inner]})])]
+      (is (nil? (repair-error (query (orders-stage {"joins"   [outer]
+                                                    "filters" [["not-null" {} (join-ref "Outer" people-id)]]}))))))))
+
+(deftest ^:parallel join-alias-field-advice-test
+  (let [message (comp :message repair-error)]
+    (testing "a ref to another table through a plain table join is told how to reach that table, and nothing else"
+      (let [q (plain-filtering people-id)
+            m (message q)]
+        (is (= [#{:plain? :other-table?}] (advice-flags q)))
+        (is (str/includes? m "drop `join-alias`"))
+        (is (str/includes? m "set both `source-field`"))
+        (is (not-any? #(str/includes? m %) ["display label" "grouped join" "add a join"]))))
+    (testing "a ref to another table in a plain table join's own fields is told to join that table"
+      (let [q (plain-join-fields people-id)
+            m (message q)]
+        (is (= [#{:plain? :other-table-in-fields?}] (advice-flags q)))
+        (is (str/includes? m "add a join on that table"))
+        (is (not-any? #(str/includes? m %) ["drop `join-alias`" "display label" "grouped join"]))))
+    (testing "a bad name through a plain table join gets only the advice about names"
+      (let [q (plain-filtering "nope")
+            m (message q)]
+        (is (= [#{:named? :plain?}] (advice-flags q)))
+        (is (str/includes? m "display label"))
+        (is (not-any? #(str/includes? m %) ["grouped join" "source-field"]))))
+    (testing "problems in a grouped and a plain table join get the advice for each"
+      (let [q (query (orders-stage {"joins"   [(join "First" [first-orders-stage]) plain-join]
+                                    "filters" [["not-null" {} (join-ref "First" "nope")]
+                                               ["not-null" {} (join-ref "Plain" people-id)]]}))]
+        (is (= [#{:named?} #{:plain? :other-table?}] (advice-flags q)))
+        (is (every? #(str/includes? (message q) %) ["display label" "grouped join" "set both `source-field`"]))))))
+
+(deftest ^:parallel join-alias-field-type-idempotent-test
+  (let [once (repair* first-order-query)]
+    (is (= once (repair* once)))))
+
+(defn- first-orders-filtering [& refs]
+  (query (orders-stage {"joins"   [(join "First" [first-orders-stage])]
+                        "filters" (mapv #(vector "not-null" {} %) refs)})))
+
+(deftest ^:parallel join-alias-field-type-unknown-column-raises-test
+  (testing "a source column the grouped join doesn't return, referenced by name, raises"
+    (let [total-ref (join-ref "First" "TOTAL")
+          e         (repair-error (first-orders-filtering total-ref))]
+      (is (=? {:agent-error? true
+               :error        :unresolved-join-alias-field
+               :problems     [{:stage 0 :join-alias "First" :clauses [total-ref] :columns ["TOTAL"] :available ["USER_ID" "min"]}]}
+              e))
+      (is (re-find #"join \"First\" doesn't return \"TOTAL\" \(available: USER_ID, min\)" (:message e)))
+      (is (str/includes? (:message e) "a grouped join returns just its breakouts and aggregations"))
+      (is (not (str/includes? (:message e) "source-field-join-alias")))))
+  (testing "every bad ref is reported in one error, across refs, joins, and stages"
+    (is (= [[0 "First" ["nope" "ORDERS.TOTAL"]] [0 "Second" ["nada"]] [1 "First" ["zilch"]]]
+           (join-problems
+            (query (orders-stage {"joins"   [(join "First" [first-orders-stage]) (join "Second" [first-orders-stage])]
+                                  "filters" [["not-null" {} (join-ref "First" "nope")]
+                                             ["not-null" {} (join-ref "First" (conj orders "TOTAL"))]
+                                             ["not-null" {} (join-ref "Second" "nada")]]})
+                   (stage {"joins"   [(join "First" [first-orders-stage] :lhs user-id-by-name)]
+                           "filters" [["not-null" {} (join-ref "First" "zilch")]]}))))))
+  (testing "a bad ref repeated in several clauses is listed once"
+    (is (= [[0 "First" ["nope"]]]
+           (join-problems (first-orders-filtering (join-ref "First" "nope") (join-ref "First" "nope"))))))
+  (testing "a by-name ref the LLM typed itself is checked too"
+    (is (= [[0 "First" ["nope"]]]
+           (join-problems (first-orders-filtering (typed (join-ref "First" "nope") "type/Text"))))))
+  (testing "a by-name ref the LLM typed itself keeps its type when the join returns the column"
+    (is (= "type/Text"
+           (base-type (get-in (repair* (first-orders-filtering (typed (join-ref "First" "min") "type/Text")))
+                              ["stages" 0 "filters" 0 2]))))))
+
+(deftest ^:parallel join-alias-field-type-nested-join-column-names-test
+  (let [self-joined [(orders-stage {"joins" [(assoc (join "Self" [(orders-stage {})]) "fields" "all")]})]
+        filtering   (fn [field-ref] (query (orders-stage {"joins"   [(join "Outer" self-joined)]
+                                                          "filters" [["not-null" {} field-ref]]})))
+        filtered    (fn [field-ref] (get-in (repair* (filtering field-ref)) ["stages" 0 "filters" 0 2]))]
+    (testing "a nested join's column is typed by each name lib resolves, and kept as written"
+      (doseq [column-name ["Self__TOTAL" "TOTAL_2"]]
+        (is (= (typed (join-ref "Outer" column-name) "type/Float")
+               (filtered (join-ref "Outer" column-name))))))
+    (testing "a quoted desired alias is unquoted and typed"
+      (is (= (typed (join-ref "Outer" "Self__TOTAL") "type/Float")
+             (filtered (join-ref "Outer" "\"Self__TOTAL\"")))))
+    (testing "a ref the LLM typed itself by the desired alias is accepted"
+      (is (= "type/Number" (base-type (filtered (typed (join-ref "Outer" "Self__TOTAL") "type/Number"))))))
+    (testing "a name the join doesn't return is still reported"
+      (is (= [[0 "Outer" ["Self__NOPE"]]] (join-problems (filtering (join-ref "Outer" "Self__NOPE"))))))))
+
+(defn- filtering-through [alias stages column]
+  (query (orders-stage {"joins"   [(join alias stages)]
+                        "filters" [["not-null" {} (join-ref alias (conj orders column))]]})))
+
+(deftest ^:parallel join-alias-path-ref-must-be-returned-by-the-join-test
+  (testing "a path ref to a column the grouped join drops raises"
+    (is (= [[0 "First" ["ORDERS.TOTAL"]]] (join-problems (filtering-through "First" [first-orders-stage] "TOTAL")))))
+  (testing "a path ref to the grouped join's breakout column is accepted"
+    (is (nil? (repair-error (filtering-through "First" [first-orders-stage] "USER_ID")))))
+  (testing "a join narrowed with `fields:` is checked"
+    (is (= [[0 "Narrow" ["ORDERS.TOTAL"]]]
+           (join-problems (filtering-through "Narrow" [(orders-stage {"fields" [(orders-col "USER_ID")]})] "TOTAL")))))
+  (testing "a two-stage join is checked"
+    (is (= [[0 "Two" ["ORDERS.TOTAL"]]]
+           (join-problems (filtering-through "Two" [(orders-stage {}) (stage {"fields" [user-id-by-name]})] "TOTAL")))))
+  (testing "through a native card, whose columns carry no field ids, a path ref matches by name"
+    (let [native [(stage {"source-card" native-orders-card-eid})]]
+      (is (nil? (repair-error (filtering-through "Native" native "CREATED_AT"))))
+      (is (= [[0 "Native" ["ORDERS.TOTAL"]]] (join-problems (filtering-through "Native" native "TOTAL"))))))
+  (testing "a path ref doesn't match a returned column of another table by name, and is reported with its table"
+    (let [e (repair-error (query (orders-stage {"joins"   [(join "Narrow" [(orders-stage {"fields" [(orders-col "ID") (orders-col "USER_ID")]})])]
+                                                "filters" [["not-null" {} (join-ref "Narrow" ["Sample" "PUBLIC" "PEOPLE" "ID"])]]})))]
+      (is (=? {:error :unresolved-join-alias-field :problems [{:columns ["PEOPLE.ID"] :available ["ID" "USER_ID"]}]} e))
+      (is (re-find #"join \"Narrow\" doesn't return \"PEOPLE.ID\" \(available: ID, USER_ID\)" (:message e)))))
+  (testing "a numeric field id target is reported by its table and field names"
+    (binding [serdes.resolve/*numeric-ids-allowed?* true]
+      (is (= [[0 "First" ["ORDERS.TOTAL"]]] (join-problems (first-orders-filtering (join-ref "First" 101))))))))
+
+(deftest ^:parallel join-alias-path-ref-with-source-field-is-skipped-test
+  (testing "a path ref with source-field (an implicit hop from the joined table) isn't checked"
+    (is (nil? (repair-error (first-orders-filtering
+                             (assoc-in (join-ref "First" (conj orders "TOTAL")) [1 "source-field"] (conj orders "USER_ID"))))))))
+
+(deftest ^:parallel join-alias-path-ref-unresolvable-field-is-skipped-test
+  (testing "a path to no real field is left for the resolver to report"
+    (is (nil? (repair-error (filtering-through "First" [first-orders-stage] "NOPE")))))
+  (testing "a numeric id of no real field is left for the resolver to report"
+    (binding [serdes.resolve/*numeric-ids-allowed?* true]
+      (is (nil? (repair-error (first-orders-filtering (join-ref "First" 999))))))))

@@ -60,7 +60,7 @@
   "Validate and save the Panda Chat configuration."
   [_route-params
    _query-params
-   body :- [:map
+   body :- [:map {:closed true}
             [:enabled boolean?]
             [:baseUrl string?]
             [:publicKey string?]

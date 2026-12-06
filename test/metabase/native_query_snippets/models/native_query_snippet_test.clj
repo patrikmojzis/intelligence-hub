@@ -13,7 +13,7 @@
       (is (thrown-with-msg?
            Exception
            #"You cannot update the creator_id of a NativeQuerySnippet\."
-           (t2/update! :model/NativeQuerySnippet snippet-id {:creator_id (mt/user->id :rasta)})))
+           (t2/update! :model/NativeQuerySnippet :id snippet-id {:creator_id (mt/user->id :rasta)})))
       (is (= (mt/user->id :lucky)
              (t2/select-one-fn :creator_id :model/NativeQuerySnippet :id snippet-id))))))
 
@@ -33,7 +33,7 @@
                      :model/Collection         {dest-collection-id :id}   {:namespace dest}
                      :model/NativeQuerySnippet {snippet-id :id} (when source
                                                                   {:collection_id source-collection-id})]
-        (t2/update! :model/NativeQuerySnippet snippet-id {:collection_id (when dest dest-collection-id)})
+        (t2/update! :model/NativeQuerySnippet :id snippet-id {:collection_id (when dest dest-collection-id)})
         (is (= (when dest dest-collection-id)
                (t2/select-one-fn :collection_id :model/NativeQuerySnippet :id snippet-id))))))
   (doseq [collection-namespace [nil "x"]]
@@ -55,16 +55,7 @@
         (is (thrown-with-msg?
              clojure.lang.ExceptionInfo
              #"A NativeQuerySnippet can only go in Collections in the :snippets namespace"
-             (t2/update! :model/NativeQuerySnippet snippet-id {:collection_id dest-collection-id})))))))
-
-(deftest identity-hash-test
-  (testing "Native query snippet hashes are composed of the name and the collection's hash"
-    (let [now #t "2022-09-01T12:34:56Z"]
-      (mt/with-temp [:model/Collection         coll    {:name "field-db" :namespace :snippets :location "/" :created_at now}
-                     :model/NativeQuerySnippet snippet {:name "my snippet" :collection_id (:id coll) :created_at now}]
-        (is (= "7ac51ad0"
-               (serdes/raw-hash ["my snippet" (serdes/identity-hash coll) (:created_at snippet)])
-               (serdes/identity-hash snippet)))))))
+             (t2/update! :model/NativeQuerySnippet :id snippet-id {:collection_id dest-collection-id})))))))
 
 (deftest basic-param-finding-test
   (testing "Can find params in a snippet"

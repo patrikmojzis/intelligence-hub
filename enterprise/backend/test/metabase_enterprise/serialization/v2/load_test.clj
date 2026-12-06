@@ -9,6 +9,7 @@
    [metabase-enterprise.serialization.v2.ingest :as serdes.ingest]
    [metabase-enterprise.serialization.v2.load :as serdes.load]
    [metabase.actions.models :as action]
+   [metabase.actions.schema :as actions.schema]
    [metabase.collections.models.collection :as collection]
    [metabase.lib-be.core :as lib-be]
    [metabase.lib.core :as lib]
@@ -18,6 +19,7 @@
    [metabase.search.core :as search]
    [metabase.test :as mt]
    [metabase.util :as u]
+   [metabase.util.humanization :as u.humanization]
    [metabase.util.json :as json]
    [metabase.warehouses.models.database :as models.database]
    [toucan2.core :as t2]))
@@ -25,7 +27,6 @@
 ;; `reindex!` below is ok in a parallel test since it's not actually executing anything.
 ;; Many tests here use the H2 test-data database (Card defaults), so we keep the H2 guard off
 ;; and re-enable H2 in the extract (production keeps it filtered).
-#_{:clj-kondo/ignore [:metabase/validate-deftest]}
 (use-fixtures :each (fn [thunk]
                       (mt/with-dynamic-fn-redefs [search/reindex! (constantly nil)
                                                   models.database/assert-not-h2! (constantly nil)]
@@ -61,6 +62,59 @@
 ;;; confound your tests with data from your dev appdb, remember to eagerly
 ;;; `(into [] (extract/extract ...))` in these tests.
 
+(defn- cause-chain-messages
+  "Messages of `e` and every exception beneath it, skipping any that have none."
+  [e]
+  ;; `keep`, not `map` - an exception with a nil message would NPE the callers' `re-find` and hide the real failure
+  (into [] (keep ex-message) (take-while some? (iterate ex-cause e))))
+
+(defn- load-failure-messages!
+  "Loads `ingestion`, expecting it to throw, and returns the thrown exception's cause-chain messages."
+  [ingestion]
+  (try
+    (serdes.load/load-metabase! ingestion)
+    ["load-metabase! unexpectedly succeeded"]
+    (catch Exception e
+      (cause-chain-messages e))))
+
+(deftest schema-validation-opt-out-reaches-import-test
+  (testing (str "GHY-4241: MB_SERIALIZATION_SKIP_SCHEMA_VALIDATION has to travel env var -> Setting -> the binding "
+                "in load-metabase! -> import-mbql. Nothing else covers that chain, so dropping the binding would "
+                "silently disable the opt-out.")
+    (let [extracted (atom nil)]
+      (mt/with-empty-h2-app-db!
+        (let [db   (ts/create! :model/Database :name "my-db")
+              coll (ts/create! :model/Collection :name "Some collection")
+              card (ts/create! :model/Card
+                               :name          "Native with a variable"
+                               :collection_id (:id coll)
+                               :dataset_query {:database (:id db)
+                                               :type     :native
+                                               :native   {:template-tags {"id" {:id           "e2d15f07-37b3-01fc-3944-2ff860a5eb46"
+                                                                                :name         "id"
+                                                                                :display-name "ID"
+                                                                                :type         :number}}
+                                                          :query         "SELECT 1 WHERE x = {{id}}"}})]
+          (reset! extracted {:db   (serdes/extract-one "Database" {} db)
+                             :coll (serdes/extract-one "Collection" {} coll)
+                             :card (serdes/extract-one "Card" {} card)})))
+      ;; a tag type this version has no representation for - what an export from a newer Metabase that introduced
+      ;; one would look like
+      (let [{:keys [db coll card]} @extracted
+            bad-card  (assoc-in card [:dataset_query :stages 0 :template-tags]
+                                {"id" {:type :tag-type-from-the-future :name "id" :display-name "ID" :id "abc-123"}})
+            ingestion #(ingestion-in-memory [db coll bad-card])
+            ours?     #(some (partial re-find #"does not match this Metabase's query schema") %)]
+        (testing "by default the schema check is what refuses the import"
+          (mt/with-empty-h2-app-db!
+            (is (ours? (load-failure-messages! (ingestion))))))
+        (testing "with the opt-out set the schema check is skipped, so the import fails downstream instead"
+          (mt/with-empty-h2-app-db!
+            (mt/with-temp-env-var-value! [mb-serialization-skip-schema-validation "true"]
+              (let [messages (load-failure-messages! (ingestion))]
+                (is (some (partial re-find #"Invalid input.*:template-tags") messages))
+                (is (not (ours? messages)))))))))))
+
 (deftest load-basics-test
   (testing "a simple, fresh collection is imported"
     (let [serialized (atom nil)
@@ -88,6 +142,47 @@
               (is (= 1 (count colls)))
               (is (= "Basic Collection" (:name (first colls))))
               (is (= eid1               (:entity_id (first colls)))))))))))
+
+(deftest inline-user-settings-round-trip-test
+  (testing "git sync's inline-user-settings mode replaces a Table's FieldUserSettings wholesale on import"
+    (let [serialized (atom nil)]
+      (ts/with-dbs [source-db dest-db]
+        (testing "extracting inline from the source"
+          (ts/with-db source-db
+            (let [db    (ts/create! :model/Database :name "my-db")
+                  table (ts/create! :model/Table :name "customers" :db_id (:id db))
+                  f1    (ts/create! :model/Field :name "age" :table_id (:id table))
+                  f2    (ts/create! :model/Field :name "email" :table_id (:id table))]
+              (t2/insert! :model/TableUserSettings {:table_id (:id table) :display_name "Renamed"})
+              (t2/insert! :model/FieldUserSettings {:field_id (:id f1) :description "edited"})
+              (reset! serialized
+                      (into [(ts/extract-one "Database" (:id db))
+                             (ts/extract-one "Table" (:id table))
+                             (ts/extract-one "Field" (:id f1))
+                             (ts/extract-one "Field" (:id f2))]
+                            (serdes/extract-all "TableUserSettings"
+                                                {:inline-user-settings true
+                                                 :filter-column        :table_id
+                                                 :filter-ids           [(:id table)]}))))))
+        (testing "the extracted TableUserSettings inlines F1's edit and no others"
+          (let [tus (first (by-model @serialized "TableUserSettings"))]
+            (is (= "Renamed" (:display_name tus)))
+            (is (= 1 (count (:fields tus))))
+            (is (= "edited" (:description (first (:fields tus)))))))
+        (testing "loading into a destination where the same Database/Table/Fields exist, and F2 has a stale row"
+          (ts/with-db dest-db
+            (let [db    (ts/create! :model/Database :name "my-db")
+                  table (ts/create! :model/Table :name "customers" :db_id (:id db))
+                  f1    (ts/create! :model/Field :name "age" :table_id (:id table))
+                  f2    (ts/create! :model/Field :name "email" :table_id (:id table))]
+              (t2/insert! :model/FieldUserSettings {:field_id (:id f2) :description "stale"})
+              (serdes.load/load-metabase! (ingestion-in-memory @serialized))
+              (testing "the Table's settings arrive"
+                (is (= "Renamed" (t2/select-one-fn :display_name :model/TableUserSettings :table_id (:id table)))))
+              (testing "F1's settings arrive"
+                (is (= "edited" (t2/select-one-fn :description :model/FieldUserSettings :field_id (:id f1)))))
+              (testing "F2's stale row is deleted -- replace semantics"
+                (is (nil? (t2/select-one :model/FieldUserSettings :field_id (:id f2))))))))))))
 
 (deftest escape-continue-on-error-roundtrip-test
   (testing "archive exported past escape analysis imports under continue-on-error without crashing (#74622)"
@@ -609,7 +704,7 @@
                     derived-measure))
             (is (= #{[{:id "my-db", :model "Database"}]
                      [{:id (:entity_id @msr1s), :model "Measure"}]}
-                   (serdes/mbql-deps (:definition derived-measure))))))
+                   (serdes/mbql-deps false (:definition derived-measure))))))
         (testing "deserializing adjusts the measure IDs properly"
           (ts/with-db dest-db
             (ts/create! :model/User :first_name "Tom" :last_name "Scholz" :email "tom@bost.on")
@@ -694,6 +789,7 @@
                        :database (:id @db1d)}
                       (:definition @msr1d))))))))))
 
+;; full serdes round-trip: source graph, export, load, then cross-check remapped IDs -- one indivisible flow
 #_{:clj-kondo/ignore [:metabase/i-like-making-cams-eyes-bleed-with-horrifically-long-tests]}
 (deftest dashboard-card-test
   ;; DashboardCard.parameter_mappings and Card.parameter_mappings are JSON-encoded lists of parameter maps, which
@@ -808,7 +904,9 @@
                                                                    :target       [:dimension [:field (:id @field1s) {:source-field (:id @field2s)}]]}])))
             (reset! serialized (into [] (serdes.extract/extract {})))
             (let [card (-> @serialized (by-model "Card") first)
-                  dash (-> @serialized (by-model "Dashboard") first)]
+                  dash (->> (by-model @serialized "Dashboard")
+                            (filter #(= (:entity_id @dash1s) (:entity_id %)))
+                            first)]
               (testing "exported :parameter_mappings are properly converted"
                 (is (= [{:parameter_id "12345678"
                          :target       [:dimension [:field ["my-db" nil "orders" "subtotal"]
@@ -975,7 +1073,6 @@
                              [:collection_id                [:= (:entity_id @coll1s)]]
                              [:name                         [:= "Some events"]]
                              [:creator_id                   [:= "tom@bost.on"]]
-                             [:created_at                   :string]
                              [:entity_id                    [:= (:entity_id timeline1)]]
                              [:description {:optional true} [:maybe :string]]
                              [:events                       [:sequential
@@ -986,7 +1083,6 @@
                                                               [:archived {:optional true}    :boolean]
                                                               [:description {:optional true} [:maybe :string]]
                                                               [:creator_id                   :string]
-                                                              [:created_at                   :string]
                                                               [:timestamp                    :string]
                                                               [:icon {:optional true}        [:maybe :string]]]]]
                              [:icon {:optional true}          [:maybe :string]]]
@@ -1158,8 +1254,8 @@
           (testing "existing FieldValues are properly found and updated"
             (is (= (set (:values @fv1s)) (set (:values @fv1d)))))
           (testing "new FieldValues are properly added"
-            (is (= (dissoc @fv2s :id :field_id :created_at :updated_at)
-                   (dissoc @fv2d :id :field_id :created_at :updated_at)))))))))
+            (is (= (dissoc @fv2s :id :field_id :created_at :updated_at :last_used_at)
+                   (dissoc @fv2d :id :field_id :created_at :updated_at :last_used_at)))))))))
 
 (deftest table-publishing-round-trip-test
   ;; Tests that is_published and collection_id survive a round-trip through serialization.
@@ -1246,10 +1342,58 @@
                                                  :entity_id     "0123456789abcdef_0123"
                                                  :name          "Some card"
                                                  :table_id      ["bad-db" nil "CUSTOMERS"]
-                                                 :visualization_settings {}}])]
-            (is (thrown-with-msg? clojure.lang.ExceptionInfo
-                                  #"was not found"
-                                  (serdes.load/load-metabase! ingestion)))))))))
+                                                 :visualization_settings {}}])
+                e         (try
+                            (serdes.load/load-metabase! ingestion)
+                            nil
+                            (catch clojure.lang.ExceptionInfo e e))]
+            (is (some? e))
+            (is (re-find #"was not found" (ex-message e)))
+            (testing "the not-found error names the entity holding the dangling reference (GHY-3992)"
+              (is (= {:model "Database" :id "bad-db"}
+                     (select-keys (ex-data e) [:model :id])))
+              (is (= {:model "Card" :id "0123456789abcdef_0123" :name "Some card"}
+                     (:referrer (ex-data e)))))
+            ;; attaching the referrer must not nest the original beneath itself: error reporting renders the
+            ;; whole cause chain, and a self-nested exception prints the same message twice
+            (testing "attaching the referrer does not duplicate the error through the cause chain"
+              (is (nil? (ex-cause e))))))
+        ;; `result-metadata-deps` derives deps only from each entry's `:field_ref`, never from its `:table_id`.
+        ;; So a result_metadata `:table_id` naming an absent database gets past dependency resolution and only
+        ;; fails inside `serdes/load-one!`, where `import-table-fk` raises ::database-not-found. (The Card's own
+        ;; top-level `table_id` cannot be used here: `populate-query-fields` recomputes it from `dataset_query`.)
+        (testing "a result_metadata table_id naming an absent database names the database and the card (GHY-3992)"
+          (let [ingestion (ingestion-in-memory [{:serdes/meta     [{:model "Card" :id "0123456789abcdef_0123"}]
+                                                 :created_at      (t/instant)
+                                                 :creator_id      "glee@rush.yyz"
+                                                 :database_id     "my-db"
+                                                 :dataset_query   {:database "my-db"
+                                                                   :type     :query
+                                                                   :query    {:source-table ["my-db" nil "CUSTOMERS"]}}
+                                                 :display         :table
+                                                 :entity_id       "0123456789abcdef_0123"
+                                                 :name            "Some card"
+                                                 :result_metadata [{:name      "STATE"
+                                                                    :base_type :type/Text
+                                                                    :table_id  ["absent-db" nil "CUSTOMERS"]}]
+                                                 :table_id        ["my-db" nil "CUSTOMERS"]
+                                                 :visualization_settings {}}])
+                e         (try
+                            (serdes.load/load-metabase! ingestion)
+                            nil
+                            (catch clojure.lang.ExceptionInfo e e))
+                root      (->> (iterate ex-cause e)
+                               (take-while some?)
+                               (some #(when (= :metabase.models.serialization.resolve.db/database-not-found
+                                               (:error (ex-data %)))
+                                        %)))]
+            (is (some? e))
+            (testing "the root cause carries the missing database name"
+              (is (some? root))
+              (is (= "absent-db" (:db-name (ex-data root)))))
+            (testing "the outer load-failure names the card that failed to load"
+              (is (= {:model "Card" :id "0123456789abcdef_0123" :name "Some card"}
+                     (:entity (ex-data e)))))))))))
 
 (deftest card-with-snippet-test
   (let [db1s      (atom nil)
@@ -1278,7 +1422,7 @@
         (testing "on extraction"
           (reset! extracted (serdes/extract-one "Card" {} @card1s))
           (is (=? {:stages [{:lib/type      :mbql.stage/native
-                             :template-tags {"snippet: things" {:snippet-id (:entity_id @snippet1s)}}}]}
+                             :template-tags [{:name "snippet: things", :snippet-id (:entity_id @snippet1s)}]}]}
                   (:dataset_query @extracted))))
         (testing "when loading"
           (let [new-eid   (u/generate-nano-id)
@@ -1376,6 +1520,81 @@
                                     :display-name "Snippet: WOOP"}}
                     template-tags))))))))
 
+(deftest load-native-card-template-tags-remap-test
+  (testing "card template tag names, display names, and the native text follow :card-id to the local card id (#77516)"
+    (let [serialized (atom nil)
+          target1s   (atom nil)
+          target-eid (atom nil)
+          native-eid (atom nil)]
+      (ts/with-dbs [source-db dest-db]
+        (ts/with-db source-db
+          (let [db       (ts/create! :model/Database :name "tag-db")
+                table    (ts/create! :model/Table :name "customers" :db_id (:id db))
+                user     (ts/create! :model/User :first_name "Tag" :last_name "User" :email "tag@user.example")
+                coll     (ts/create! :model/Collection :name "Tag Collection")
+                target   (ts/create! :model/Card
+                                     :name "BH Population Model"
+                                     :collection_id (:id coll)
+                                     :creator_id (:id user)
+                                     :database_id (:id db)
+                                     :table_id (:id table)
+                                     :dataset_query {:type     :query
+                                                     :database (:id db)
+                                                     :query    {:source-table (:id table)}})
+                tag-name (str "#" (:id target) "-bh-population-model")]
+            (ts/create! :model/Card
+                        :name "Native Referencing Card"
+                        :collection_id (:id coll)
+                        :creator_id (:id user)
+                        :database_id (:id db)
+                        :query_type :native
+                        :entity_id "nativecardtagseid0001"
+                        :dataset_query {:type     :native
+                                        :database (:id db)
+                                        :native   {:query (format "SELECT * FROM {{%s}}" tag-name)
+                                                   :template-tags
+                                                   {tag-name {:id           "203a5ecb-24b1-4d5b-8bee-b3520d21fa89"
+                                                              :name         tag-name
+                                                              :display-name (u.humanization/name->human-readable-name :simple tag-name)
+                                                              :type         "card"
+                                                              :card-id      (:id target)}}}})
+            (reset! target1s target)
+            (reset! target-eid (:entity_id target))
+            (reset! native-eid "nativecardtagseid0001")
+            (reset! serialized (into [] (serdes.extract/extract {:no-settings true})))))
+        (ts/with-db dest-db
+          ;; pre-create some cards so the referenced card can't land on its source id
+          (let [db    (ts/create! :model/Database :name "other-db")
+                table (ts/create! :model/Table :name "orders" :db_id (:id db))
+                user  (ts/create! :model/User :first_name "Tag" :last_name "User" :email "tag@user.example")]
+            (dotimes [i 3]
+              (ts/create! :model/Card
+                          :name (str "Filler " i)
+                          :creator_id (:id user)
+                          :database_id (:id db)
+                          :table_id (:id table)
+                          :dataset_query {:type     :query
+                                          :database (:id db)
+                                          :query    {:source-table (:id table)}})))
+          (serdes.load/load-metabase! (ingestion-in-memory @serialized))
+          (let [target-id    (t2/select-one-fn :id :model/Card :entity_id @target-eid)
+                new-tag-name (str "#" target-id "-bh-population-model")
+                stored-query #(t2/select-one-fn :dataset_query :model/Card :entity_id @native-eid)
+                query        (stored-query)]
+            (is (some? target-id))
+            (is (not= (:id @target1s) target-id)
+                "the referenced card must land on a different id for this test to prove anything")
+            (is (= (format "SELECT * FROM {{%s}}" new-tag-name)
+                   (-> query :stages first :native)))
+            (is (=? [{:type         :card
+                      :name         new-tag-name
+                      :display-name (u.humanization/name->human-readable-name :simple new-tag-name)
+                      :card-id      target-id}]
+                    (-> query :stages first :template-tags)))
+            (testing "re-importing over the existing card (the update path) repairs the same way"
+              (serdes.load/load-metabase! (ingestion-in-memory @serialized))
+              (is (= query (stored-query))))))))))
+
 (deftest load-action-test
   (let [serialized (atom nil)
         eid (u/generate-nano-id)]
@@ -1391,12 +1610,13 @@
                                      :dataset_query {:database (:id db)
                                                      :type   :native
                                                      :native {:query "select 1"}})
-                _action-id (action/insert! {:entity_id     eid
-                                            :name          "the action"
-                                            :model_id      (:id card)
-                                            :type          :query
-                                            :dataset_query (mt/mbql-query users {:limit 1})
-                                            :database_id   (:id db)})]
+                _action-id (action/insert! (lib/normalize ::actions.schema/action.for-insert
+                                                          {:entity_id     eid
+                                                           :name          "the action"
+                                                           :model_id      (:id card)
+                                                           :type          :query
+                                                           :dataset_query (mt/mbql-query users {:limit 1})
+                                                           :database_id   (:id db)}))]
             (reset! serialized (into [] (serdes.extract/extract {:no-settings true})))
             (let [action-serialized (first (filter (fn [{[{:keys [model id]}] :serdes/meta}]
                                                      (and (= model "Action") (= id eid)))
@@ -1473,9 +1693,9 @@
             (serdes.load/load-metabase! (ingestion-in-memory extract1))
             (ts/with-db source-db
               ;; delete the 1st series and update the 3rd series to have position 0, and the 2nd series to have position 1
-              (t2/delete! :model/DashboardCardSeries (:id series1s))
-              (t2/update! :model/DashboardCardSeries (:id series3s) {:position 0})
-              (t2/update! :model/DashboardCardSeries (:id series2s) {:position 1})
+              (t2/delete! :model/DashboardCardSeries :id (:id series1s))
+              (t2/update! :model/DashboardCardSeries :id (:id series3s) {:position 0})
+              (t2/update! :model/DashboardCardSeries :id (:id series2s) {:position 1})
               (let [extract2 (into [] (serdes.extract/extract {:no-settings true :no-data-model true}))]
                 (ts/with-db dest-db
                   (let [series-card2d        (t2/select-one :model/Card :entity_id (:entity_id series-card2s))
@@ -1736,7 +1956,7 @@
       (ts/with-db source-db
         (let [coll (ts/create! :model/Collection :name "coll")
               card (ts/create! :model/Card :name "self-ref card" :collection_id (:id coll))
-              _    (t2/update! :model/Card (:id card)
+              _    (t2/update! :model/Card :id (:id card)
                                {:parameters [(card-sourced-param (:id card))]})
               ser  (into [] (serdes.extract/extract {:no-settings   true
                                                      :no-data-model false}))]
@@ -1759,8 +1979,8 @@
         (let [coll   (ts/create! :model/Collection :name "coll")
               card-a (ts/create! :model/Card :name "card a" :collection_id (:id coll))
               card-b (ts/create! :model/Card :name "card b" :collection_id (:id coll))
-              _      (t2/update! :model/Card (:id card-a) {:parameters [(card-sourced-param (:id card-b))]})
-              _      (t2/update! :model/Card (:id card-b) {:parameters [(card-sourced-param (:id card-a))]})
+              _      (t2/update! :model/Card :id (:id card-a) {:parameters [(card-sourced-param (:id card-b))]})
+              _      (t2/update! :model/Card :id (:id card-b) {:parameters [(card-sourced-param (:id card-a))]})
               ser    (into [] (serdes.extract/extract {:no-settings   true
                                                        :no-data-model false}))]
           (testing "loading on top of the existing cards"
@@ -1789,7 +2009,7 @@
               dash (ts/create! :model/Dashboard :name "dash" :collection_id (:id coll))
               card (ts/create! :model/Card :name "dq card" :dashboard_id (:id dash))
               _    (ts/create! :model/DashboardCard :dashboard_id (:id dash) :card_id (:id card))
-              _    (t2/update! :model/Dashboard (:id dash)
+              _    (t2/update! :model/Dashboard :id (:id dash)
                                {:parameters [(card-sourced-param (:id card))]})
               ser  (into [] (serdes.extract/extract {:no-settings   true
                                                      :no-data-model false}))]
@@ -1884,16 +2104,11 @@
                          (t2/select-one-fn :details :model/Database)))))))))
       (mt/with-temp [:model/Database   _ {:name    "My Database"
                                           :details {:some "secret"}}]
-        (testing "with :include-database-secrets"
+        (testing "connection details are never exported, even when :include-database-secrets is requested"
           (let [extracted (vec (serdes.extract/extract {:no-settings true :include-database-secrets true}))
                 dbs       (filterv #(= "Database" (:model (last (serdes/path %)))) extracted)]
             (is (= 1 (count dbs)))
-            (is (every? :details dbs))
-            (ts/with-db dest-db
-              (testing "Details are imported if provided"
-                (serdes.load/load-metabase! (ingestion-in-memory extracted))
-                (is (= (:details (first dbs))
-                       (t2/select-one-fn :details :model/Database)))))))))))
+            (is (not-any? :details dbs))))))))
 
 (deftest unique-dimensions-test
   (ts/with-dbs [source-db dest-db]
@@ -1911,45 +2126,6 @@
                      (t2/select-one-fn :entity_id :model/Dimension :field_id (mt/id :venues :price))))
               (is (= nil
                      (t2/select-one :model/Dimension :entity_id (:entity_id d2)))))))))))
-
-(deftest nested-identity-hashes-test ;; tests serdes/nested behavior for identity hashes
-  (let [ids (atom {})]
-    (ts/with-dbs [source-db dest-db]
-      (ts/with-db source-db
-        (mt/with-temp [:model/Collection    coll {:name "Coll"}
-                       :model/Dashboard     dash {:name "Dash"}
-                       :model/Card          c1   {:name "Card 1"}
-                       :model/DashboardCard dc1  {:dashboard_id (:id dash)
-                                                  :card_id      (:id c1)}]
-          (testing "Store deserialized data ids in preparation for test"
-            (let [ser1 (vec (serdes.extract/extract {:no-settings true}))]
-              (ts/with-db dest-db
-                (serdes.load/load-metabase! (ingestion-in-memory ser1))
-                (reset! ids
-                        (vec
-                         (for [[_name e] {:coll coll :dash dash :c1 c1 :dc1 dc1}]
-                           [(t2/model e) (:id (t2/select-one (t2/model e) :entity_id (:entity_id e)))]))))))
-          (testing "Convert everything to using identity hashes"
-            (t2/update! :model/Collection :id (:id coll) {:entity_id (serdes/identity-hash coll)})
-            (t2/update! :model/Dashboard :id (:id dash) {:entity_id (serdes/identity-hash dash)})
-            (t2/update! :model/Card :id (:id c1) {:entity_id (serdes/identity-hash c1)})
-            (t2/update! :model/DashboardCard :id (:id dc1) {:entity_id (serdes/identity-hash dc1)}))
-          (is (= 8 (count (serdes/entity-id "Card"
-                                            (t2/select-one [:model/Card :entity_id] :id (:id c1))))))
-          (testing "Identity hashes end up in target db in place of entity ids"
-            (let [ser2 (vec (serdes.extract/extract {:no-settings true :no-data-model true :no-transforms true}))]
-              (testing "\nWe exported identity hashes"
-                (doseq [e ser2
-                        :when (:entity_id e)]
-                  (is (= 8 (count (-> e :entity_id str/trim))))))
-              (ts/with-db dest-db
-                (serdes.load/load-metabase! (ingestion-in-memory ser2))
-                (testing "\nAll entities (including nested dashcards) were updated"
-                  (doseq [[model id] @ids
-                          :let       [e (t2/select-one model :id id)]]
-                    (testing (format "%s has identity hash in the db" model)
-                      (is (= (serdes/identity-hash e)
-                             (serdes/entity-id (name model) e))))))))))))))
 
 (deftest identically-named-fields-test
   (mt/with-empty-h2-app-db!
@@ -1975,10 +2151,48 @@
                              {:model "Field" :id "field"}
                              {:model "Field" :id "field"}]}
               (ts/extract-one "Field" (:id f3))))
-      (t2/update! :model/Field (:id f3) {:description "some new one"})
+      (t2/update! :model/Field :id (:id f3) {:description "some new one"})
       (is (serdes.load/load-metabase! (ingestion-in-memory ser)))
       (is (= "desc"
-             (t2/select-one-fn :description :model/Field (:id f3)))))))
+             (t2/select-one-fn :description :model/Field :id (:id f3)))))))
+
+(deftest field-data-sensitivity-round-trip-test
+  (testing "data_sensitivity travels through export and import on both Field and FieldUserSettings"
+    (let [serialized (atom nil)
+          in-db?     (fn [entity] (-> entity :serdes/meta first :id (= "labeled-db")))
+          field-ser  (fn [entities field-name]
+                       (u/seek #(and (in-db? %)
+                                     (-> % :serdes/meta last :model (= "Field"))
+                                     (= field-name (:name %)))
+                               entities))]
+      (ts/with-dbs [source-db dest-db]
+        (ts/with-db source-db
+          (let [db    (ts/create! :model/Database :name "labeled-db")
+                table (ts/create! :model/Table    :name "CONTACTS" :db_id (:id db))
+                email (ts/create! :model/Field    :name "CONTACT_EMAIL" :table_id (:id table) :data_sensitivity :PII)
+                _     (ts/create! :model/Field    :name "CONTACT_ROW"   :table_id (:id table))
+                _     (ts/create! :model/FieldUserSettings :field_id (:id email) :data_sensitivity :PII)]
+            (reset! serialized (into [] (serdes.extract/extract {})))
+            (testing "the labeled Field and its FieldUserSettings both export the label"
+              (is (= :PII (:data_sensitivity (field-ser @serialized "CONTACT_EMAIL"))))
+              (is (= :PII (-> (u/seek #(and (in-db? %) (-> % :serdes/meta last :model (= "TableUserSettings")))
+                                      @serialized)
+                              :fields first :data_sensitivity))))
+            (testing "the unlabeled Field exports no data_sensitivity key"
+              (is (not (contains? (field-ser @serialized "CONTACT_ROW") :data_sensitivity))))))
+        (ts/with-db dest-db
+          (serdes.load/load-metabase! (ingestion-in-memory @serialized))
+          (let [db-id    (t2/select-one-fn :id :model/Database :name "labeled-db")
+                table-id (t2/select-one-fn :id :model/Table :name "CONTACTS" :db_id db-id)
+                email-id (t2/select-one-fn :id :model/Field :name "CONTACT_EMAIL" :table_id table-id)
+                row-id   (t2/select-one-fn :id :model/Field :name "CONTACT_ROW"   :table_id table-id)]
+            (testing "the label imports back to the keyword on the Field"
+              (is (= :PII (t2/select-one-fn :data_sensitivity :model/Field :id email-id))))
+            (testing "the label imports back to the keyword on the FieldUserSettings mirror"
+              (is (= :PII (t2/select-one-fn :data_sensitivity :model/FieldUserSettings :field_id email-id))))
+            (testing "the unlabeled field stays nil with no mirror row"
+              (is (nil? (t2/select-one-fn :data_sensitivity :model/Field :id row-id)))
+              (is (not (t2/exists? :model/FieldUserSettings :field_id row-id))))))))))
 
 (deftest blank-eid-creates-new-entity-test
   (mt/with-empty-h2-app-db!
@@ -2163,8 +2377,8 @@
                                          :name "Test Transform"
                                          :description "A test transform"
                                          :collection_id (:id coll)
-                                         :source {:query (mbql5-query (:id db) (:id table))
-                                                  :type "query"}
+                                         :source {:type :query
+                                                  :query (mbql5-query (:id db) (:id table))}
                                          :target {:database (:id db)
                                                   :type "table"
                                                   :schema "public"
@@ -2184,54 +2398,165 @@
                 (is (some? transform))
                 (is (= (:id db) (:source_database_id transform)))))))))))
 
-(deftest transform-with-deleted-source-database-load-test
-  (testing "An orphaned transform (source database was deleted before export) round-trips through serdes as a tombstone (GDGT-2447)"
+(deftest transform-unresolved-source-skipped-test
+  (testing "Transform exported without its deleted source database is skipped on load"
     (mt/with-premium-features #{:transforms-basic}
       (let [serialized (atom nil)]
         (ts/with-dbs [source-db dest-db]
           (ts/with-db source-db
             (t2/delete! :model/TransformTag)
-            (let [db    (ts/create! :model/Database :name "soon-to-be-deleted")
-                  table (ts/create! :model/Table :name "customers" :db_id (:id db))
-                  coll  (ts/create! :model/Collection :name "Transform Collection" :namespace :transforms)
-                  _     (ts/create! :model/Transform
-                                    :name "Orphan Transform"
-                                    :description "Transform whose source DB will be deleted"
-                                    :collection_id (:id coll)
-                                    :source {:query (mbql5-query (:id db) (:id table))
-                                             :type "query"}
-                                    :target {:database (:id db)
-                                             :type "table"
-                                             :schema "public"
-                                             :name "orphan_target"})]
-              ;; Deleting the database cascade-SET-NULLs source_database_id (FK action)
-              ;; AND cascade-deletes the Table (Field FKs) — the transform survives as a tombstone.
-              (t2/delete! :model/Database :name "soon-to-be-deleted")
+            (let [db    (ts/create! :model/Database :name "my-db")
+                  table (ts/create! :model/Table :name "customers" :db_id (:id db))]
+              (ts/create! :model/Transform
+                          :name "Unresolved Transform"
+                          :source {:type :query
+                                   :query (mbql5-query (:id db) (:id table))}
+                          :target {:database (:id db)
+                                   :type "table"
+                                   :schema "public"
+                                   :name "target_table"})
               (reset! serialized (into [] (serdes.extract/extract {})))))
-          (let [minimal (mapv (fn [entity]
-                                (if (= "Transform" (-> entity :serdes/meta last :model))
-                                  (select-keys entity [:serdes/meta :entity_id :name
-                                                       :source :target])
-                                  entity))
-                              @serialized)]
-            (testing "the extracted transform carries the :serdes/unresolved flag and verbatim body"
-              (let [extracted (first (filter #(= "Transform" (-> % :serdes/meta last :model)) minimal))]
-                (is (some? extracted))
-                (is (true? (get-in extracted [:source :serdes/unresolved])))
-                ;; native query text is preserved verbatim
-                (is (some? (get-in extracted [:source :query])))))
+          (let [unresolved (mapv (fn [entity]
+                                   (cond-> entity
+                                     (= "Transform" (-> entity :serdes/meta last :model))
+                                     (update :source #(-> %
+                                                          (assoc :serdes/unresolved true)
+                                                          (assoc-in [:query :database] nil)))))
+                                 @serialized)]
             (ts/with-db dest-db
               (t2/delete! :model/TransformTag)
-              (serdes.load/load-metabase! (ingestion-in-memory minimal))
-              (let [transform (t2/select-one :model/Transform :name "Orphan Transform")]
-                (testing "transform round-trips and ends up as a tombstone in the destination instance"
-                  (is (some? transform))
-                  (is (nil? (:source_database_id transform))
-                      "source_database_id should be nil — there's no DB to bind to")
-                  (is (not (contains? (:source transform) :serdes/unresolved))
-                      "the :serdes/unresolved marker should have been stripped on import")
-                  (is (some? (get-in transform [:source :query]))
-                      "the query body should be preserved as a breadcrumb"))))))))))
+              (serdes.load/load-metabase! (ingestion-in-memory unresolved))
+              (is (not (t2/exists? :model/Transform :name "Unresolved Transform")))
+              (is (t2/exists? :model/Database :name "my-db")))))))))
+
+(deftest transform-checkpoint-field-remap-test
+  (testing "checkpoint-filter-field-id survives serdes into an instance with different field IDs (GDGT-2906)"
+    (mt/with-premium-features #{:transforms-basic}
+      (let [serialized (atom nil)]
+        (ts/with-dbs [source-db dest-db]
+          (ts/with-db source-db
+            (t2/delete! :model/TransformTag)
+            (let [db    (ts/create! :model/Database :name "my-db")
+                  table (ts/create! :model/Table :name "customers" :db_id (:id db))
+                  field (ts/create! :model/Field :name "updated_at" :table_id (:id table)
+                                    :base_type :type/DateTime)
+                  _     (ts/create! :model/Transform
+                                    :name "Checkpoint Transform"
+                                    :source {:type :query
+                                             :query (mbql5-query (:id db) (:id table))
+                                             :source-incremental-strategy {:type "checkpoint"
+                                                                           :checkpoint-filter-field-id (:id field)
+                                                                           :lookback {:value 4 :unit "day"}}}
+                                    :target {:database (:id db)
+                                             :type "table-incremental"
+                                             :schema "public"
+                                             :name "target_table"
+                                             :target-incremental-strategy {:type "append"}})]
+              (reset! serialized (into [] (serdes.extract/extract {})))))
+          (testing "the export contains a portable field ref, not a numeric ID"
+            (let [transform (first (filter #(= "Transform" (-> % :serdes/meta last :model)) @serialized))]
+              (is (= ["my-db" nil "customers" "updated_at"]
+                     (get-in transform [:source :source-incremental-strategy :checkpoint-filter-field-id])))))
+          (ts/with-db dest-db
+            (t2/delete! :model/TransformTag)
+            ;; shift the ID sequences so a raw numeric ID could not accidentally resolve
+            (let [db    (ts/create! :model/Database :name "padding-db")
+                  table (ts/create! :model/Table :name "padding" :db_id (:id db))]
+              (ts/create! :model/Field :name "padding_field" :table_id (:id table)))
+            (serdes.load/load-metabase! (ingestion-in-memory @serialized))
+            (let [transform (t2/select-one :model/Transform :name "Checkpoint Transform")
+                  field     (t2/select-one :model/Field :name "updated_at")]
+              (is (some? transform))
+              (is (some? field))
+              (is (= (:id field)
+                     (get-in transform [:source :source-incremental-strategy :checkpoint-filter-field-id]))
+                  "the imported checkpoint field id points at the destination's field row")
+              (testing "the lookback config rides along unchanged"
+                (is (= {:value 4 :unit "day"}
+                       (get-in transform [:source :source-incremental-strategy :lookback])))))))))))
+
+(deftest transform-dangling-checkpoint-field-export-test
+  (testing "a checkpoint field id whose field no longer exists is dropped from the export and doesn't fail the import (GDGT-2906)"
+    (mt/with-premium-features #{:transforms-basic}
+      (let [serialized (atom nil)]
+        (ts/with-dbs [source-db dest-db]
+          (ts/with-db source-db
+            (t2/delete! :model/TransformTag)
+            (let [db    (ts/create! :model/Database :name "my-db")
+                  table (ts/create! :model/Table :name "customers" :db_id (:id db))
+                  _     (ts/create! :model/Transform
+                                    :name "Stale Checkpoint Transform"
+                                    :source {:type :query
+                                             :query (mbql5-query (:id db) (:id table))
+                                             :source-incremental-strategy {:type "checkpoint"
+                                                                           :checkpoint-filter-field-id 999999999}}
+                                    :target {:database (:id db)
+                                             :type "table-incremental"
+                                             :schema "public"
+                                             :name "target_table"
+                                             :target-incremental-strategy {:type "append"}})]
+              (reset! serialized (into [] (serdes.extract/extract {})))))
+          (testing "the dangling id is dropped rather than exported as a local number or a broken field ref"
+            (let [transform (first (filter #(= "Transform" (-> % :serdes/meta last :model)) @serialized))]
+              (is (= {:type "checkpoint"}
+                     (get-in transform [:source :source-incremental-strategy])))))
+          (ts/with-db dest-db
+            (t2/delete! :model/TransformTag)
+            (testing "a local id an older export carried is imported as is"
+              (serdes.load/load-metabase!
+               (ingestion-in-memory
+                (mapv #(cond-> %
+                         (= "Transform" (-> % :serdes/meta last :model))
+                         (assoc-in [:source :source-incremental-strategy :checkpoint-filter-field-id] 999999999))
+                      @serialized)))
+              (is (= 999999999
+                     (get-in (t2/select-one :model/Transform :name "Stale Checkpoint Transform")
+                             [:source :source-incremental-strategy :checkpoint-filter-field-id]))))))))))
+
+(defn- extract-merge-transform!
+  "Creates a merge-strategy Transform keyed on `target_table.id` in the current app DB and returns its extraction."
+  []
+  (t2/delete! :model/TransformTag)
+  (let [db           (ts/create! :model/Database :name "my-db")
+        source-table (ts/create! :model/Table :name "customers" :db_id (:id db))
+        target-table (ts/create! :model/Table :name "target_table" :schema "public" :db_id (:id db))
+        key-field    (ts/create! :model/Field :name "id" :table_id (:id target-table) :base_type :type/Integer)]
+    (ts/create! :model/Transform
+                :name "Merge Transform"
+                :source {:type  :query
+                         :query (mbql5-query (:id db) (:id source-table))}
+                :target {:database                    (:id db)
+                         :type                        "table-incremental"
+                         :schema                      "public"
+                         :name                        "target_table"
+                         :target-incremental-strategy {:type       "merge"
+                                                       :unique-key [{:name "id" :field-id (:id key-field)}]}})
+    (into [] (serdes.extract/extract {}))))
+
+(defn- merge-transform-unique-key
+  "The unique key of the merge Transform among `entities`."
+  [entities]
+  (get-in (first (by-model entities "Transform")) [:target :target-incremental-strategy :unique-key]))
+
+(deftest transform-merge-key-names-only-test
+  (testing "merge unique-key travels by column name only, so import creates no stub target table"
+    (mt/with-premium-features #{:transforms-basic}
+      (let [serialized (atom nil)]
+        (ts/with-dbs [source-db dest-db]
+          (ts/with-db source-db
+            (reset! serialized (->> (extract-merge-transform!)
+                                    (remove #(some #{{:model "Table" :id "target_table"}} (:serdes/meta %)))
+                                    vec)))
+          (testing "export carries column names without field ids"
+            (is (= [{:name "id"}]
+                   (merge-transform-unique-key @serialized))))
+          (ts/with-db dest-db
+            (t2/delete! :model/TransformTag)
+            (serdes.load/load-metabase! (ingestion-in-memory @serialized))
+            (is (= [{:name "id"}]
+                   (get-in (t2/select-one :model/Transform :name "Merge Transform")
+                           [:target :target-incremental-strategy :unique-key])))
+            (is (not (t2/exists? :model/Table :name "target_table")))))))))
 
 (deftest table-created-by-transform-load-test
   (testing "Table created by a Transform can be imported via serialization (GDGT-2444)"
@@ -2243,10 +2568,9 @@
             (let [db        (ts/create! :model/Database :name "my-db")
                   transform (ts/create! :model/Transform
                                         :name "Hello Transform"
-                                        :source {:query {:database (:id db)
-                                                         :type "native"
-                                                         :native {:query "select 'hello' message"}}
-                                                 :type "query"}
+                                        :source {:type :query
+                                                 :query (lib/native-query (lib-be/application-database-metadata-provider (:id db))
+                                                                          "select 'hello' message")}
                                         :target {:database (:id db)
                                                  :type "table"
                                                  :schema "public"
@@ -2357,7 +2681,7 @@
           (ts/with-db source-db
             (ts/create! :model/Channel :name "Test Email Channel"
                         :type :channel/email
-                        :details {:host "smtp.example.com" :port 587}
+                        :details {}
                         :description "A test email channel")
             (reset! serialized (into [] (serdes.extract/extract {})))
             (is (some (fn [{[{:keys [model id]}] :serdes/meta}]
@@ -2410,7 +2734,7 @@
         (ts/with-db source-db
           (ts/create! :model/Channel :name "Minimal Channel"
                       :type :channel/email
-                      :details {:host "smtp.example.com" :port 587}
+                      :details {}
                       :description "Some description")
           (reset! serialized (into [] (serdes.extract/extract {}))))
         (let [minimal (mapv (fn [entity]
@@ -2641,6 +2965,23 @@
                 (is (= (format "/%d/" (:id lib-dest)) (:location metrics-dest)))
                 (is (= (format "/%d/%d/" (:id lib-dest) (:id data-dest)) (:location sub-dest)))))))))))
 
+(deftest library-import-across-locales-test
+  (mt/with-premium-features #{:library}
+    (doseq [[export-locale import-locale] [["en" "fr"] ["fr" "en"]]]
+      (testing (format "Library exported under %s loads under %s" export-locale import-locale)
+        (let [serialized (atom nil)]
+          (ts/with-dbs [source-db dest-db]
+            (ts/with-db source-db
+              (collection/create-library-collection!)
+              (mt/with-user-locale export-locale
+                (reset! serialized (into [] (serdes.extract/extract {:no-settings true})))))
+            (ts/with-db dest-db
+              (collection/create-library-collection!)
+              (mt/with-user-locale import-locale
+                (serdes.load/load-metabase! (ingestion-in-memory @serialized)))
+              (is (= "Library"
+                     (t2/select-one-fn :name :collection :entity_id collection/library-entity-id))))))))))
+
 (deftest library-import-preserves-existing-permissions-test
   (testing "Importing library subcollections does not overwrite existing permissions on destination"
     (let [serialized (atom nil)
@@ -2689,3 +3030,64 @@
                     (is (= (:id data-dest) (:id data-after))))
                   (testing "permissions are unchanged after import"
                     (is (= perms-before perms-after))))))))))))
+
+(deftest glossary-round-trip-test
+  (let [serialized (atom nil)
+        eid        (atom nil)]
+    (ts/with-dbs [source-db dest-db]
+      (ts/with-db source-db
+        (let [entry (ts/create! :model/Glossary :term "ARR" :definition "Annual recurring revenue")]
+          (reset! eid (:entity_id entry))
+          (reset! serialized (into [] (serdes.extract/extract {:no-settings true})))))
+      (testing "the export is keyed on entity_id"
+        (is (contains? (ids-by-model @serialized "Glossary") @eid)))
+      (testing "importing into an empty app db reproduces the term, definition and entity_id"
+        (ts/with-db dest-db
+          (serdes.load/load-metabase! (ingestion-in-memory @serialized))
+          (is (=? [{:term "ARR" :definition "Annual recurring revenue" :entity_id @eid}]
+                  (t2/select :model/Glossary)))))
+      (testing "importing again updates in place rather than duplicating"
+        (ts/with-db dest-db
+          (serdes.load/load-metabase! (ingestion-in-memory @serialized))
+          (is (= 1 (t2/count :model/Glossary))))))))
+
+(deftest glossary-load-find-local-test
+  (mt/with-temp [:model/Glossary entry {:term "ARR" :definition "Annual recurring revenue"}]
+    (testing "an entity_id path finds the row"
+      (is (= (:id entry) (:id (serdes/load-find-local [{:model "Glossary" :id (:entity_id entry)}])))))
+    (testing "a term-keyed path from a pre-entity_id export finds the row"
+      (is (= (:id entry) (:id (serdes/load-find-local [{:model "Glossary" :id "ARR"}])))))
+    (testing "a term that is itself 21 nano-id characters still finds the row by term"
+      (mt/with-temp [:model/Glossary shaped {:term "CustomerLifetimeValue" :definition "x"}]
+        (is (= (:id shaped) (:id (serdes/load-find-local [{:model "Glossary" :id "CustomerLifetimeValue"}]))))))
+    (testing "an unknown term finds nothing"
+      (is (nil? (serdes/load-find-local [{:model "Glossary" :id "No such term"}]))))))
+
+(deftest glossary-import-matches-existing-term-test
+  (let [glossary-file (fn [id entity]
+                        (merge {:serdes/meta [{:model "Glossary" :id id}]
+                                :term        "ARR"
+                                :definition  "Annual recurring revenue (imported)"
+                                :creator_id  "crowberto@metabase.com"
+                                :created_at  "2026-09-11T00:00:00Z"
+                                :updated_at  "2026-09-11T00:00:00Z"}
+                               entity))]
+    (testing "a term-keyed file exported before entity_id existed updates the same-term row and keeps its entity_id"
+      (mt/with-empty-h2-app-db!
+        (let [{local-eid :entity_id} (ts/create! :model/Glossary :term "ARR" :definition "local")]
+          (serdes.load/load-metabase! (ingestion-in-memory [(glossary-file "ARR" nil)]))
+          (is (=? [{:term "ARR" :definition "Annual recurring revenue (imported)" :entity_id local-eid}]
+                  (t2/select :model/Glossary))))))
+    (testing "a file whose term exists locally under another entity_id updates that row in place and adopts the file's entity_id"
+      (mt/with-empty-h2-app-db!
+        (let [file-eid       "glossaryfileeid000001"
+              {local-id :id} (ts/create! :model/Glossary :term "ARR" :definition "local")]
+          (serdes.load/load-metabase! (ingestion-in-memory [(glossary-file file-eid {:entity_id file-eid})]))
+          (is (=? [{:id local-id :term "ARR" :definition "Annual recurring revenue (imported)" :entity_id file-eid}]
+                  (t2/select :model/Glossary))))))
+    (testing "a file whose entity_id and term are both new inserts a row"
+      (mt/with-empty-h2-app-db!
+        (let [file-eid "glossaryfileeid000002"]
+          (serdes.load/load-metabase! (ingestion-in-memory [(glossary-file file-eid {:entity_id file-eid})]))
+          (is (=? [{:term "ARR" :entity_id file-eid}]
+                  (t2/select :model/Glossary))))))))

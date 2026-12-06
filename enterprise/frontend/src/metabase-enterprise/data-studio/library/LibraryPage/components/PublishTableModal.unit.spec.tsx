@@ -10,9 +10,9 @@ import {
   setupTableSelectionInfoEndpoint,
 } from "__support__/server-mocks";
 import { mockSettings } from "__support__/settings";
+import { createMockState } from "__support__/state";
 import { renderWithProviders, screen, waitFor } from "__support__/ui";
 import type { OmniPickerItem } from "metabase/common/components/Pickers";
-import { createMockState } from "metabase/redux/store/mocks";
 import type { BulkTableSelectionInfo } from "metabase-types/api";
 import {
   createMockBulkTableInfo,
@@ -43,7 +43,7 @@ jest.mock("metabase/common/components/Pickers/EntityPicker", () => ({
             id: 1,
             name: "ORDERS",
             database_id: 1,
-          } as OmniPickerItem)
+          })
         }
       >
         Select Orders
@@ -86,6 +86,7 @@ function setup({
     collection: { id: 6464 },
     collectionItems: [
       createMockCollectionItem({
+        // Unjustified type cast. FIXME
         id: dataCollection.id as number,
         name: dataCollection.name,
         model: "collection",

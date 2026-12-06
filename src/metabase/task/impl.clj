@@ -33,7 +33,7 @@
    [metabase.util.malli.schema :as ms])
   (:import
    (org.quartz CronTrigger JobDetail JobExecutionContext JobExecutionException JobKey JobListener
-               JobPersistenceException ObjectAlreadyExistsException Scheduler Trigger TriggerKey
+               JobPersistenceException ObjectAlreadyExistsException Scheduler SchedulerException Trigger TriggerKey
                TriggerListener)))
 
 (set! *warn-on-reflection* true)
@@ -133,14 +133,17 @@
         (reset-errored-triggers! new-scheduler)
         (init-tasks!)))))
 
-;;; this is a function mostly to facilitate testing.
-(defn- disable-scheduler? []
-  (some-> (env/env :mb-disable-scheduler) Boolean/parseBoolean))
+(defn scheduler-disabled?
+  "Whether the task scheduler is explicitly disabled via the `MB_DISABLE_SCHEDULER` env var. When true the
+  scheduler is still initialized (in standby mode, so the Quartz job store stays writable) but is never
+  started, so no triggers ever fire on this node."
+  []
+  (boolean (some-> (env/env :mb-disable-scheduler) Boolean/parseBoolean)))
 
 (defn start-scheduler!
   "Start the task scheduler. Tasks do not run before calling this function."
   []
-  (if (disable-scheduler?)
+  (if (scheduler-disabled?)
     (log/warn  "Metabase task scheduler disabled. Scheduled tasks will not be ran.")
     (do (init-scheduler!)
         (qs/start (scheduler))
@@ -183,7 +186,7 @@
                          (str " (chosen randomly from " (count triggers) " existing ones)"))))
           (.rescheduleJob scheduler replaced-key new-trigger))))
     (catch Throwable e
-      (log/error e "Error rescheduling job"))))
+      (log/errorf "Error rescheduling job: %s" (ex-message e)))))
 
 (mu/defn reschedule-trigger!
   "Reschedule a trigger with the same key as the given trigger.
@@ -215,7 +218,24 @@
     (when-let [scheduler (scheduler)]
       (.triggerJob scheduler job-key))
     (catch Throwable e
-      (log/errorf e "Failed to trigger immediate execution of task %s" job-key))))
+      (log/errorf "Failed to trigger immediate execution of task %s: %s" job-key (ex-message e)))))
+
+(def metrics-job-name-key
+  "The key of a job data entry that names the job in metrics in place of its job key, for jobs with a key per target."
+  "metrics-job-name")
+
+(mu/defn schedule-once! :- [:maybe :boolean]
+  "Store the one-shot `trigger` of `job` in place of a stored trigger with its key, whether that one waits or its run is
+  in progress, and return true, or nil when this node has no running scheduler or Quartz refuses the trigger."
+  [job     :- (ms/InstanceOfClass JobDetail)
+   trigger :- (ms/InstanceOfClass Trigger)]
+  (when-let [scheduler (scheduler)]
+    (when-not (.isInStandbyMode scheduler)
+      (try
+        (.scheduleJob scheduler ^JobDetail job ^java.util.Set (hash-set trigger) true)
+        true
+        (catch SchedulerException e
+          (log/warnf "Could not schedule trigger %s: %s" (.getName (.getKey ^Trigger trigger)) (ex-message e)))))))
 
 (mu/defn delete-task!
   "Delete a task from the scheduler"
@@ -323,7 +343,7 @@
         (catch ClassNotFoundException _
           (log/infof "Class not found for Quartz Job %s. This probably means that this job was removed or renamed." (.getName job-key)))
         (catch Throwable e
-          (log/warnf e "Error fetching details for Quartz Job: %s" (.getName job-key)))))))
+          (log/warnf "Error fetching details for Quartz Job %s: %s" (.getName job-key) (ex-message e)))))))
 
 (defn- jobs-info []
   (->> (some-> (scheduler) (.getJobKeys nil))
@@ -351,9 +371,10 @@
      (try
        ~@body
        (catch Exception e#
-         (log/error e# msg#)
+         (log/error msg# (ex-message e#))
          (throw (JobExecutionException. msg# e# true))))))
 
+;; this is the sanctioned metabase.task/defjob wrapper; it must expand to the quartzite macro
 #_{:clj-kondo/ignore [:discouraged-var]}
 (defmacro defjob
   "Like `clojurewerkz.quartzite.task/defjob` but with a log context and an OpenTelemetry tracing span."

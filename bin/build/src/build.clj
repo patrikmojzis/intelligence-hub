@@ -38,7 +38,8 @@
                      "MB_EDITION" mb-edition
                      "GIT_BRANCH" (env/env :git-branch)
                      "GIT_COMMIT_SHA" (env/env :git-commit-sha)
-                     "EMIT_BUNDLE_STATS" (or (env/env :emit-bundle-stats) "false")}}
+                     "EMIT_BUNDLE_STATS" (or (env/env :emit-bundle-stats) "false")
+                     "INSTRUMENT_COVERAGE" (or (env/env :instrument-coverage) "false")}}
               "bun" "run" "build-release"))
       (u/step "Build static viz"
         (u/sh {:dir u/project-root-directory

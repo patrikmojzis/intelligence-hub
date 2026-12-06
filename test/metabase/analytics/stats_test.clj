@@ -245,22 +245,19 @@
     (doseq [tz ["Pacific/Auckland" "Europe/Helsinki"]]
       (testing tz
         (mt/with-app-db-timezone-id! tz
-          (let [get-executions #(:executions (#'stats/execution-metrics))
-                before         (get-executions)]
-            (mt/with-temp [:model/QueryExecution _ (merge query-execution-defaults
-                                                          {:started_at (-> (t/offset-date-time (t/zone-id "UTC"))
-                                                                           (t/minus (t/days 30))
-                                                                           (t/plus (t/minutes 10)))})]
-              (is (= (inc before)
-                     (get-executions))
-                  "execution metrics include query executions since 30 days ago"))
-            (mt/with-temp [:model/QueryExecution _ (merge query-execution-defaults
-                                                          {:started_at (-> (t/offset-date-time (t/zone-id "UTC"))
-                                                                           (t/minus (t/days 30))
-                                                                           (t/minus (t/minutes 10)))})]
-              (is (= before
-                     (get-executions))
-                  "the executions metrics exclude query executions before 30 days ago"))))))))
+          (mt/with-temp [:model/QueryExecution {inside :id} (merge query-execution-defaults
+                                                                   {:started_at (-> (t/offset-date-time (t/zone-id "UTC"))
+                                                                                    (t/minus (t/days 30))
+                                                                                    (t/plus (t/minutes 10)))})
+                         :model/QueryExecution {outside :id} (merge query-execution-defaults
+                                                                    {:started_at (-> (t/offset-date-time (t/zone-id "UTC"))
+                                                                                     (t/minus (t/days 30))
+                                                                                     (t/minus (t/minutes 10)))})]
+            ;; QueryExecutions are written asynchronously in batches, so rows queued by other tests can commit at any
+            ;; moment. Count against a table holding only the two rows under test instead of against a delta.
+            (t2/delete! :model/QueryExecution :id [:not-in [inside outside]])
+            (is (= 1 (:executions (#'stats/execution-metrics)))
+                "the 30 day cutoff includes the execution 10 minutes after it and excludes the one 10 minutes before")))))))
 
 ;;; +----------------------------------------------------------------------------------------------------------------+
 ;;; |                                                Pulses & Alerts                                                 |
@@ -545,7 +542,9 @@
   "Set of features intentionally excluded from the daily stats ping. If you add a new feature, either add it to the stats ping
   or to this set, so that [[every-feature-is-accounted-for-test]] passes."
   #{:audit-app ;; tracked under :mb-analytics
+    :change-log
     :collection-cleanup
+    :data-apps-preview
     :data-complexity-score
     :development-mode
     :library
@@ -705,9 +704,10 @@
               (#'stats/transform-metrics))))
     (testing "with transforms and recent runs"
       (mt/with-temp [:model/Transform transform {:target {:database (mt/id)
-                                                          :table "test_table"}
+                                                          :type     "table"
+                                                          :name     "test_table"}
                                                  :name "Test SQL transform"
-                                                 :source {:type "query"
+                                                 :source {:type :query
                                                           :query (lib/native-query (mt/metadata-provider) "SELECT 1")}}
                      :model/TransformRun _ {:start_time (t/minus (t/offset-date-time) (t/hours 1))
                                             :transform_id (:id transform)}]
@@ -715,9 +715,10 @@
                 (#'stats/transform-metrics)))))
     (testing "with old transform runs"
       (mt/with-temp [:model/Transform transform {:target {:database (mt/id)
-                                                          :table "test_table"}
+                                                          :type     "table"
+                                                          :name     "test_table"}
                                                  :name "Test SQL transform"
-                                                 :source {:type "query"
+                                                 :source {:type :query
                                                           :query (lib/native-query (mt/metadata-provider) "SELECT 1")}}
                      :model/TransformRun _ {:start_time (t/minus (t/offset-date-time) (t/hours 25))
                                             :transform_id (:id transform)}]

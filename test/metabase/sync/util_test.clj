@@ -6,6 +6,7 @@
    [clojure.test :refer :all]
    [java-time.api :as t]
    [metabase.driver :as driver]
+   [metabase.events.core :as events]
    [metabase.models.interface :as mi]
    [metabase.sync.core :as sync]
    [metabase.sync.sync-metadata :as sync-metadata]
@@ -13,10 +14,14 @@
    [metabase.sync.util :as sync-util]
    [metabase.task-history.models.task-history :as task-history]
    [metabase.test :as mt]
+   [metabase.test.fixtures :as fixtures]
    [metabase.test.util :as tu]
+   [metabase.util.quick-task :as quick-task]
    [toucan2.core :as t2]))
 
 (set! *warn-on-reflection* true)
+
+(use-fixtures :once (fixtures/initialize :db))
 
 ;;; +----------------------------------------------------------------------------------------------------------------+
 ;;; |                                           Duplicate Sync Prevention                                            |
@@ -111,7 +116,7 @@
   (let [process-name (mt/random-name)
         step-1-name  (mt/random-name)
         step-2-name  (mt/random-name)
-        sync-steps   [(sync-util/create-sync-step step-1-name (fn [_] (Thread/sleep 10) {:foo "bar"}))
+        sync-steps   [(sync-util/create-sync-step step-1-name (fn [_] (Thread/sleep 10) {:total-tables 1}))
                       (sync-util/create-sync-step step-2-name (fn [_] (Thread/sleep 10)))]
         mock-db      (mi/instance :model/Database {:name "test", :id 1, :engine :h2})
         [results]    (:operation-results
@@ -129,7 +134,7 @@
       (is (=? (merge default-task-history {:task process-name, :task_details nil})
               (fetch-task-history-row process-name))))
     (testing "step 1 history"
-      (is (=? (merge default-task-history {:task step-1-name, :task_details {:foo "bar"}})
+      (is (=? (merge default-task-history {:task step-1-name, :task_details {:total-tables 1}})
               (fetch-task-history-row step-1-name))))
     (testing "step 2 history"
       (is (=? (merge default-task-history {:task step-2-name, :task_details nil})
@@ -223,8 +228,8 @@
           (is (true?
                (str/includes? results "4.0 s"))))))))
 
-(derive ::sync-error-handling-begin ::sync-util/event)
-(derive ::sync-error-handling-end ::sync-util/event)
+(events/derive! ::sync-error-handling-begin ::sync-util/event)
+(events/derive! ::sync-error-handling-end ::sync-util/event)
 
 (deftest ^:parallel error-handling-test
   (testing "A ConnectException will cause sync to stop"
@@ -285,33 +290,33 @@
 (deftest initial-sync-status-test
   (mt/dataset test-data
     (testing "If `initial-sync-status` on a DB is `incomplete`, it is marked as `complete` when sync-metadata has finished"
-      (let [_  (t2/update! :model/Database (mt/id) {:initial_sync_status "incomplete"})
+      (let [_  (t2/update! :model/Database :id (mt/id) {:initial_sync_status "incomplete"})
             db (t2/select-one :model/Database :id (mt/id))]
         (sync/sync-database! db)
         (is (= "complete" (t2/select-one-fn :initial_sync_status :model/Database :id (:id db))))))
     (testing "If `initial-sync-status` on a DB is `complete`, it remains `complete` when sync is run again"
-      (let [_  (t2/update! :model/Database (mt/id) {:initial_sync_status "complete"})
+      (let [_  (t2/update! :model/Database :id (mt/id) {:initial_sync_status "complete"})
             db (t2/select-one :model/Database :id (mt/id))]
         (sync/sync-database! db)
         (is (= "complete" (t2/select-one-fn :initial_sync_status :model/Database :id (:id db))))))
     (testing "If `initial-sync-status` on a table is `incomplete`, it is marked as `complete` after the sync-fks step
                        has finished"
       (let [table-id (t2/select-one-fn :id :model/Table :db_id (mt/id) :active true)
-            _        (t2/update! :model/Table table-id {:initial_sync_status "incomplete"})
+            _        (t2/update! :model/Table :id table-id {:initial_sync_status "incomplete"})
             _table   (t2/select-one :model/Table :id table-id)]
         (sync/sync-database! (mt/db))
         (is (= "complete" (t2/select-one-fn :initial_sync_status :model/Table :id table-id)))))
     (testing "Database and table syncs are marked as complete even if the initial scan is :schema only"
-      (let [_        (t2/update! :model/Database (mt/id) {:initial_sync_status "incomplete"})
+      (let [_        (t2/update! :model/Database :id (mt/id) {:initial_sync_status "incomplete"})
             db       (t2/select-one :model/Database :id (mt/id))
             table-id (t2/select-one-fn :id :model/Table :db_id (mt/id) :active true)
-            _        (t2/update! :model/Table table-id {:initial_sync_status "incomplete"})
+            _        (t2/update! :model/Table :id table-id {:initial_sync_status "incomplete"})
             _table   (t2/select-one :model/Table :id table-id)]
         (sync/sync-database! db {:scan :schema})
         (is (= "complete" (t2/select-one-fn :initial_sync_status :model/Database :id (:id db))))
         (is (= "complete" (t2/select-one-fn :initial_sync_status :model/Table :id table-id)))))
     (testing "If a non-recoverable error occurs during sync, `initial-sync-status` on the database is set to `aborted`"
-      (let [_  (t2/update! :model/Database (mt/id) {:initial_sync_status "incomplete"})
+      (let [_  (t2/update! :model/Database :id (mt/id) {:initial_sync_status "incomplete"})
             db (t2/select-one :model/Database :id (mt/id))]
         (mt/with-dynamic-fn-redefs [sync-metadata/make-sync-steps (fn [_]
                                                                     [(sync-util/create-sync-step
@@ -321,7 +326,7 @@
           (is (= "aborted" (t2/select-one-fn :initial_sync_status :model/Database :id (:id db)))))))
     (testing "If `initial-sync-status` is `aborted` for a database, it is set to `complete` the next time sync finishes
                        without error"
-      (let [_  (t2/update! :model/Database (mt/id) {:initial_sync_status "complete"})
+      (let [_  (t2/update! :model/Database :id (mt/id) {:initial_sync_status "complete"})
             db (t2/select-one :model/Database :id (mt/id))]
         (sync/sync-database! db)
         (is (= "complete" (t2/select-one-fn :initial_sync_status :model/Database :id (:id db))))))))
@@ -334,8 +339,8 @@
       (let [[active-table inactive-table] (t2/select :model/Table :db_id (mt/id) :active true)
             get-active-table #(t2/select-one :model/Table :id (:id active-table))
             get-inactive-table #(t2/select-one :model/Table :id (:id inactive-table))]
-        (t2/update! :model/Table (:id active-table) {:initial_sync_status "complete" :active true})
-        (t2/update! :model/Table (:id inactive-table) {:initial_sync_status "complete" :active false})
+        (t2/update! :model/Table :id (:id active-table) {:initial_sync_status "complete" :active true})
+        (t2/update! :model/Table :id (:id inactive-table) {:initial_sync_status "complete" :active false})
         (let [syncing-chan   (a/chan)
               completed-chan (a/chan)]
           (let [sync-fields! (mt/original-fn #'sync-fields/sync-fields!)]
@@ -366,3 +371,42 @@
            :sync db "test sync failure"
            (fn [] (throw (Exception. "sync boom"))))
           (is (< initial (mt/metric-value system :metabase-sync/failures {:driver "h2"}))))))))
+
+;;; +----------------------------------------------------------------------------------------------------------------+
+;;; |                                          Tables that take part in sync                                         |
+;;; +----------------------------------------------------------------------------------------------------------------+
+
+(defn- in-sync-tables? [table-id]
+  (contains? (into #{} (map :id) (sync-util/reducible-sync-tables (mt/id))) table-id))
+
+(defn- set-visibility-type-via-api! [table-id visibility-type]
+  (mt/user-http-request :crowberto :put 200 (format "table/%d" table-id) {:visibility_type visibility-type}))
+
+(deftest reducible-sync-tables-follows-user-visibility-test
+  (mt/with-dynamic-fn-redefs [quick-task/submit-task! (fn [_task])]
+    (testing "a visible table takes part in sync"
+      (mt/with-temp [:model/Table {table-id :id} {:db_id (mt/id) :name "VENUES"}]
+        (is (in-sync-tables? table-id))))
+    (testing "a table sync recorded as hidden is left out"
+      (mt/with-temp [:model/Table {table-id :id} {:db_id (mt/id) :name "VENUES" :visibility_type :hidden}]
+        (is (not (in-sync-tables? table-id)))))
+    (testing "a table hidden through PUT /api/table/:id is left out"
+      (mt/with-temp [:model/Table {table-id :id} {:db_id (mt/id) :name "VENUES"}]
+        (set-visibility-type-via-api! table-id "hidden")
+        (is (not (in-sync-tables? table-id)))))
+    (testing "a table hidden through the Data Studio data layer is left out"
+      (mt/with-temp [:model/Table {table-id :id} {:db_id (mt/id) :name "VENUES"}]
+        (mt/user-http-request :crowberto :post 200 "data-studio/table/edit" {:table_ids [table-id] :data_layer "hidden"})
+        (is (not (in-sync-tables? table-id)))))
+    (testing "a hidden table takes part in sync again once the user un-hides it"
+      (mt/with-temp [:model/Table {table-id :id} {:db_id (mt/id) :name "VENUES"}]
+        (set-visibility-type-via-api! table-id "hidden")
+        (set-visibility-type-via-api! table-id nil)
+        (is (in-sync-tables? table-id))))
+    (testing "a cruft table takes part in sync once the user sets its visibility_type to NULL"
+      (mt/with-temp [:model/Table {table-id :id} {:db_id (mt/id) :name "VENUES" :visibility_type :cruft}]
+        (is (not (in-sync-tables? table-id)))
+        (set-visibility-type-via-api! table-id nil)
+        (is (= {:visibility_type nil :visibility_type_set true}
+               (t2/select-one [:model/TableUserSettings :visibility_type :visibility_type_set] :table_id table-id)))
+        (is (in-sync-tables? table-id))))))

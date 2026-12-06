@@ -4,7 +4,6 @@
    [metabase.lib.core :as lib]
    [metabase.lib.metadata :as lib.metadata]
    [metabase.models.interface :as mi]
-   [metabase.models.serialization :as serdes]
    [metabase.permissions.core :as perms]
    [metabase.permissions.models.data-permissions :as data-perms]
    [metabase.request.session :as session]
@@ -41,15 +40,6 @@
   [referenced-measure-id]
   (measure-definition [:measure {:lib/uuid (str (random-uuid))} referenced-measure-id]))
 
-(deftest identity-hash-test
-  (testing "Measure hashes are composed of the measure name and table identity-hash"
-    (let [now   #t "2022-09-01T12:34:56Z"
-          table (t2/select-one :model/Table (mt/id :venues))]
-      (mt/with-temp [:model/Measure measure {:name "total sales" :table_id (:id table) :created_at now
-                                             :definition (measure-definition (lib/count))}]
-        (is (= (serdes/raw-hash ["total sales" (serdes/identity-hash table) (:created_at measure)])
-               (serdes/identity-hash measure)))))))
-
 (deftest update-measure-cycle-detection-test
   (testing "Updating a measure to reference a non-existent measure should fail"
     (mt/with-temp [:model/Measure {measure-id :id} {:name "Measure"
@@ -59,7 +49,7 @@
       (is (thrown-with-msg?
            Exception
            #"does not exist"
-           (t2/update! :model/Measure measure-id {:definition (measure-definition-referencing 99999)})))))
+           (t2/update! :model/Measure :id measure-id {:definition (measure-definition-referencing 99999)})))))
   (testing "Updating a measure to reference itself should fail"
     (mt/with-temp [:model/Measure {measure-id :id} {:name "Measure"
                                                     :table_id (mt/id :venues)
@@ -68,7 +58,7 @@
       (is (thrown-with-msg?
            Exception
            #"[Cc]ycle"
-           (t2/update! :model/Measure measure-id {:definition (measure-definition-referencing measure-id)})))))
+           (t2/update! :model/Measure :id measure-id {:definition (measure-definition-referencing measure-id)})))))
   (testing "Updating a measure to create an indirect cycle should fail"
     (mt/with-temp [:model/Measure {measure-1-id :id} {:name "Measure 1"
                                                       :table_id (mt/id :venues)
@@ -81,7 +71,7 @@
       (is (thrown-with-msg?
            Exception
            #"[Cc]ycle"
-           (t2/update! :model/Measure measure-1-id {:definition (measure-definition-referencing measure-2-id)})))))
+           (t2/update! :model/Measure :id measure-1-id {:definition (measure-definition-referencing measure-2-id)})))))
 ;;; ------------------------------------------------ Metric Reference Tests ------------------------------------------------
 
   (defn- metric-query
@@ -138,7 +128,7 @@
           (is (thrown-with-msg?
                Exception
                #"[Mm]easures cannot reference metrics"
-               (t2/update! :model/Measure measure-id
+               (t2/update! :model/Measure :id measure-id
                            {:definition (measure-definition (lib.metadata/metric mp metric-id))}))))))))
 
 ;;; ------------------------------------------------ MBQL4 Rejection Tests ------------------------------------------------
@@ -179,14 +169,14 @@
         (is (thrown-with-msg?
              Exception
              #"Invalid measure definition"
-             (t2/update! :model/Measure measure-id
+             (t2/update! :model/Measure :id measure-id
                          {:definition {:source-table (mt/id :venues)
                                        :aggregation [[:count]]}}))))
       (testing "MBQL4 full query"
         (is (thrown-with-msg?
              Exception
              #"Invalid measure definition"
-             (t2/update! :model/Measure measure-id
+             (t2/update! :model/Measure :id measure-id
                          {:definition {:database (mt/id)
                                        :type :query
                                        :query {:source-table (mt/id :venues)

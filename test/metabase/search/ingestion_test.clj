@@ -3,13 +3,20 @@
    [clojure.core.cache :as cache]
    [clojure.test :refer :all]
    [metabase.lib-be.metadata.jvm :as metadata.jvm]
+   [metabase.lib.convert :as lib.convert]
+   [metabase.lib.core :as lib]
+   [metabase.lib.metadata :as lib.metadata]
    [metabase.lib.metadata.protocols :as lib.metadata.protocols]
    [metabase.search.core :as search]
    [metabase.search.engine :as search.engine]
    [metabase.search.ingestion :as search.ingestion]
+   [metabase.search.ingestion.query :as search.ingestion.query]
    [metabase.search.spec :as search.spec]
    [metabase.search.test-util :as search.tu]
-   [metabase.test :as mt]))
+   [metabase.test :as mt]
+   [metabase.util.json :as json]
+   [metabase.util.queue :as queue]
+   [toucan2.core :as t2]))
 
 (deftest extract-model-and-id
   (is (= ["action" "1895"] (#'search.ingestion/extract-model-and-id ["action" [:= 1895 :this.id]])))
@@ -27,7 +34,7 @@
                    :name        "Test Name"
                    :description "Test Description"
                    :other-field "Other Value"}]
-      (with-redefs [search.spec/spec spec-fn]
+      (mt/with-dynamic-fn-redefs [search.spec/spec spec-fn]
         (is (= "Test Name Test Description"
                (#'search.ingestion/searchable-text record))))))
   (testing "searchable-text with map format and transforms"
@@ -36,7 +43,7 @@
           record               {:model       "test"
                                 :name        "CamelCaseTest"
                                 :description "Simple description"}]
-      (with-redefs [search.spec/spec spec-fn]
+      (mt/with-dynamic-fn-redefs [search.spec/spec spec-fn]
         (is (= "CamelCaseTest Camel Case Test Simple description"
                (#'search.ingestion/searchable-text record))))))
   (testing "searchable-text filters out blank values"
@@ -45,7 +52,7 @@
                    :name        "Test Name"
                    :description "  " ;; whitespace only
                    :empty-field nil}]
-      (with-redefs [search.spec/spec spec-fn]
+      (mt/with-dynamic-fn-redefs [search.spec/spec spec-fn]
         (is (= "Test Name"
                (#'search.ingestion/searchable-text record)))))))
 
@@ -56,7 +63,7 @@
                    :name        "Sales Dashboard"
                    :description "Shows quarterly sales data"
                    :other-field "Other Value"}]
-      (with-redefs [search.spec/spec spec-fn]
+      (mt/with-dynamic-fn-redefs [search.spec/spec spec-fn]
         (is (= "[card]\nname: Sales Dashboard\ndescription: Shows quarterly sales data"
                (#'search.ingestion/embeddable-text record))))))
   (testing "embeddable-text with map format"
@@ -65,7 +72,7 @@
           record  {:model       "dashboard"
                    :name        "Test Dashboard"
                    :description "A test dashboard"}]
-      (with-redefs [search.spec/spec spec-fn]
+      (mt/with-dynamic-fn-redefs [search.spec/spec spec-fn]
         (is (= "[dashboard]\nname: Test Dashboard\ndescription: A test dashboard"
                (#'search.ingestion/embeddable-text record))))))
   (testing "embeddable-text filters out blank values"
@@ -74,14 +81,14 @@
                    :name        "Test Card"
                    :description "  "
                    :empty-field nil}]
-      (with-redefs [search.spec/spec spec-fn]
+      (mt/with-dynamic-fn-redefs [search.spec/spec spec-fn]
         (is (= "[card]\nname: Test Card"
                (#'search.ingestion/embeddable-text record))))))
   (testing "embeddable-text does not apply transform functions"
     (let [spec-fn (constantly {:search-terms {:name search.spec/explode-camel-case}})
           record  {:model "table"
                    :name  "CamelCaseTest"}]
-      (with-redefs [search.spec/spec spec-fn]
+      (mt/with-dynamic-fn-redefs [search.spec/spec spec-fn]
         (is (= "[table]\nname: CamelCaseTest"
                (#'search.ingestion/embeddable-text record))
             "Transformation functions should not be applied to embeddable text for semantic search"))))
@@ -91,7 +98,7 @@
           record  {:model    "document"
                    :name     "Q3 Planning"
                    :document "the full document body"}]
-      (with-redefs [search.spec/spec spec-fn]
+      (mt/with-dynamic-fn-redefs [search.spec/spec spec-fn]
         (is (= "[document]\nname: Q3 Planning"
                (#'search.ingestion/embeddable-text record))
             "Excluded fields must not appear in the semantic-search embedding text")
@@ -100,28 +107,63 @@
             "Excluded fields remain in full-text searchable-text")))))
 
 (deftest execute-all-function-attrs-test
-  (testing "function-attr returning a map merges its keys into the document"
-    (let [spec {:attrs {:temporal-info {:fn       (constantly {:has_temporal_dim true :non_temporal_dim_ids "[1 2]"})
-                                        :provides [:has-temporal-dim :non-temporal-dim-ids]}}}]
-      (is (= {:has_temporal_dim true :non_temporal_dim_ids "[1 2]"}
-             (#'search.ingestion/execute-all-function-attrs spec {})))))
-  (testing "function-attr without :provides falls back to writing snake_case attr-key on non-map results"
+  (testing "function-attr result is written under the snake_case attr-key"
     (let [spec {:attrs {:native-query {:fn (constantly "SELECT 1")}}}]
       (is (= {:native_query "SELECT 1"}
              (#'search.ingestion/execute-all-function-attrs spec {})))))
-  (testing "function-attr with :provides skips writing when result is not a map"
-    (let [spec {:attrs {:temporal-info {:fn       (fn [_] (throw (ex-info "boom" {})))
-                                        :provides [:has-temporal-dim :non-temporal-dim-ids]}}}]
-      (is (= {} (#'search.ingestion/execute-all-function-attrs spec {}))))))
+  (testing "function-attr receives only the record keys declared in :fields"
+    (let [spec {:attrs {:native-query {:fn     #(vec (sort (keys %)))
+                                       :fields [:dataset_query :query_type]}}}]
+      (is (= {:native_query [:dataset_query :query_type]}
+             (#'search.ingestion/execute-all-function-attrs
+              spec
+              {:dataset_query "{}" :query_type "native" :name "ignored"})))))
+  (testing "a throwing function-attr leaves its column nil"
+    (let [spec {:attrs {:native-query {:fn (fn [_] (throw (ex-info "boom" {})))}}}]
+      (is (= {:native_query nil}
+             (#'search.ingestion/execute-all-function-attrs spec {}))))))
+
+(deftest execute-all-function-attrs-metric-reference-cycle-test
+  (testing "a card whose metric references form a cycle yields a document without temporal keys, instead of throwing (#74954)"
+    (letfn [(metric-query [metric-id]
+              {:database (mt/id)
+               :type     :query
+               :query    {:source-table (mt/id :orders)
+                          :aggregation  [["metric" metric-id]]}})]
+      ;; keep the cyclic cards out of the shared ingestion queue, where concurrently-running tests would index them
+      (binding [search.ingestion/*disable-updates* true]
+        (mt/with-temp
+          [:model/Card
+           {a-id :id}
+           {:name "Metric A"
+            :type :metric
+            :dataset_query (let [mp (mt/metadata-provider)]
+                             (-> (lib/query mp (lib.metadata/table mp (mt/id :orders)))
+                                 (lib/aggregate (lib/count))
+                                 lib.convert/->legacy-MBQL))}
+           :model/Card
+           {b-id :id}
+           {:name "Metric B"
+            :type :metric
+            :dataset_query (metric-query a-id)}]
+          ;; close the cycle A -> B -> A; nothing rejects reference cycles at write time
+          (t2/update! :model/Card :id a-id {:dataset_query (metric-query b-id)})
+          (let [result (#'search.ingestion/execute-all-function-attrs
+                        (search.spec/spec "card")
+                        {:dataset_query (json/encode (metric-query a-id))
+                         :query_type    "query"})]
+            (is (map? result))
+            (is (not (contains? result :has_temporal_dim)))
+            (is (not (contains? result :non_temporal_dim_ids)))))))))
 
 (deftest search-term-columns-test
   (testing "search-term-columns with vector format"
     (is (= #{:name :description}
-           (set (#'search.ingestion/search-term-columns [:name :description])))))
+           (set (#'search.ingestion.query/search-term-columns [:name :description])))))
   (testing "search-term-columns with map format"
     (is (= #{:name :description}
-           (set (#'search.ingestion/search-term-columns {:name identity
-                                                         :description nil}))))))
+           (set (#'search.ingestion.query/search-term-columns {:name identity
+                                                               :description nil}))))))
 
 (deftest search-items-count-test
   (testing "search-items-count returns correct count with various searchable items"
@@ -162,10 +204,12 @@
 (deftest bulk-ingest!-caches-metadata-providers-test
   (testing "bulk-ingest! caches metadata providers so the factory is only called once per database-id"
     (let [factory-calls (atom 0)]
-      (with-redefs [search.engine/active-engines                                (fn []
-                                                                                  (simulate-metadata-lookups)
-                                                                                  nil)
-                    metadata.jvm/application-database-metadata-provider-factory (counting-factory factory-calls)]
+      (mt/with-dynamic-fn-redefs
+        [search.engine/active-engines
+         (fn []
+           (simulate-metadata-lookups)
+           nil)
+         metadata.jvm/application-database-metadata-provider-factory (counting-factory factory-calls)]
         (search.ingestion/bulk-ingest! [])
         (is (= 1 @factory-calls)
             "Factory should be called once, not once per metadata-provider lookup")))))
@@ -174,10 +218,12 @@
   (testing "bulk-ingest! reuses an outer cache and does not rebuild providers already in it"
     (let [factory-calls  (atom 0)
           existing-cache (atom (cache/basic-cache-factory {}))]
-      (with-redefs [search.engine/active-engines (fn []
-                                                   (simulate-metadata-lookups)
-                                                   nil)
-                    metadata.jvm/application-database-metadata-provider-factory (counting-factory factory-calls)]
+      (mt/with-dynamic-fn-redefs
+        [search.engine/active-engines
+         (fn []
+           (simulate-metadata-lookups)
+           nil)
+         metadata.jvm/application-database-metadata-provider-factory (counting-factory factory-calls)]
         (binding [metadata.jvm/*metadata-provider-cache* existing-cache]
           (metadata.jvm/application-database-metadata-provider 1)
           (let [pre-calls @factory-calls]
@@ -206,7 +252,7 @@
 (deftest curation-signals-surfaced-in-results-test
   (testing "curated (all models) and table data_layer ride through legacy_input to appdb search results,
             so Metabot can render them (BOT-1570) — not just stored in the filtering column"
-    (search.tu/with-new-search-if-available-without-fallback
+    (search.tu/with-appdb-search-if-available-without-fallback
       (mt/with-temp [:model/Database {db-id :id} {}
                      :model/Table _ {:db_id          db-id
                                      :name           "Curatedgoldtbl"
@@ -218,3 +264,66 @@
                           first)]
           (is (=? {:model "table" :curated true :data_authority "authoritative" :data_layer "final"}
                   result)))))))
+
+(deftest await-pending-updates-waits-for-in-flight-batch-test
+  (let [test-queue     (queue/delay-queue)
+        listener-name (str (random-uuid))
+        processing    (promise)
+        release-batch (promise)
+        indexed       (atom [])
+        update        ["card" [:= :this.id 1]]
+        later-update  ["card" [:= :this.id 2]]]
+    (with-redefs [search.ingestion/queue           test-queue
+                  search.ingestion/pending-updates (atom 0)
+                  search.ingestion/listener-name   listener-name]
+      (mt/with-dynamic-fn-redefs
+        [search.engine/active-engines (constantly [:search.engine/appdb])
+         search.ingestion/bulk-ingest! (fn [updates]
+                                         (deliver processing true)
+                                         (deref release-batch 5000 ::timeout)
+                                         (swap! indexed into updates))]
+        (search.ingestion/start-listener!)
+        (try
+          (search.ingestion/ingest-maybe-async! [update] false)
+          (is (true? (deref processing 2000 ::timeout)))
+          (is (empty? test-queue))
+          (is (false? (search.ingestion/await-pending-updates! 10))
+              "An empty queue does not mean the worker finished indexing")
+          (mt/with-log-messages-for-level [messages [metabase.search.ingestion :warn]]
+            (search.ingestion/wait-for-idle! :settle-ms 0 :timeout-ms 10 :poll-ms 1)
+            (is (=? [{:message #"wait-for-idle! timed out.*"}] (messages))
+                "The running batch prevents the queue from being idle"))
+          (testing "Discarding queued work preserves the running batch"
+            (search.ingestion/ingest-maybe-async! [later-update later-update] false)
+            (search.ingestion/clear-queue!)
+            (is (empty? test-queue))
+            (is (false? (search.ingestion/await-pending-updates! 10))))
+          (deliver release-batch true)
+          (is (true? (search.ingestion/await-pending-updates! 2000)))
+          (is (= [update] @indexed))
+          (testing "New updates remain tracked after clearing the queue"
+            (search.ingestion/ingest-maybe-async! [later-update] false)
+            (is (true? (search.ingestion/await-pending-updates! 2000)))
+            (is (= [update later-update] @indexed)))
+          (finally
+            (deliver release-batch true)
+            (queue/stop-listening! listener-name)))))))
+
+(deftest await-pending-updates-after-ingestion-error-test
+  (let [listener-name (str (random-uuid))
+        attempted     (promise)]
+    (with-redefs [search.ingestion/queue           (queue/delay-queue)
+                  search.ingestion/pending-updates (atom 0)
+                  search.ingestion/listener-name   listener-name]
+      (mt/with-dynamic-fn-redefs
+        [search.engine/active-engines (constantly [:search.engine/appdb])
+         search.ingestion/bulk-ingest! (fn [_updates]
+                                         (deliver attempted true)
+                                         (throw (ex-info "Indexing failed" {})))]
+        (search.ingestion/start-listener!)
+        (try
+          (search.ingestion/ingest-maybe-async! [["card" [:= :this.id 1]]] false)
+          (is (true? (search.ingestion/await-pending-updates! 2000)))
+          (is (true? (deref attempted 2000 ::timeout)))
+          (finally
+            (queue/stop-listening! listener-name)))))))

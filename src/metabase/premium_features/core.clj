@@ -37,6 +37,7 @@
   quotas
   TokenStatus
   clear-cache!
+  clear-local-cache!
   token-check-url
   transform-metered-as
   transform-stats]
@@ -52,6 +53,7 @@
   enable-any-sso?
   enable-audit-app?
   enable-cache-granular-controls?
+  enable-change-log?
   enable-collection-cleanup?
   enable-config-text-file?
   enable-content-translation?
@@ -59,6 +61,7 @@
   enable-custom-viz?
   enable-data-complexity-score?
   enable-dashboard-subscription-filters?
+  enable-data-apps?
   enable-database-auth-providers?
   enable-database-routing?
   enable-library?
@@ -71,6 +74,7 @@
   enable-email-restrict-recipients?
   enable-embedding-sdk-origins?
   enable-embedding-simple-feature?
+  enable-multi-factor-auth?
   enable-official-collections?
   enable-preemptive-caching?
   enable-query-reference-validation?
@@ -90,7 +94,6 @@
   enable-basic-transforms?
   enable-python-transforms?
   enable-upload-management?
-  enable-workspaces?
   enable-whitelabeling?
   enable-writable-connection?
   has-attached-dwh?

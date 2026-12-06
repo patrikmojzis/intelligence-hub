@@ -2,12 +2,12 @@ import type { SuggestionModel } from "metabase/rich_text_editing/tiptap/extensio
 
 import type { MetabotAgentId } from "../state";
 
-export interface MetabotConfig {
-  agentId?: MetabotAgentId;
-  emptyText?: string;
-  hideSuggestedPrompts?: boolean;
-  preventRetryMessage?: boolean;
+export interface MetabotChatConfig {
   suggestionModels: SuggestionModel[];
+}
+
+export interface MetabotConfig extends MetabotChatConfig {
+  agentId: MetabotAgentId;
 }
 
 export interface MetabotProps {

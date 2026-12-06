@@ -2,19 +2,28 @@
   (:require
    [clojure.set :as set]
    [clojure.test :refer :all]
+   [malli.core :as mc]
    [metabase-enterprise.impersonation.models]
-   [metabase-enterprise.serialization.v2.backfill-ids :as serdes.backfill]
-   [metabase-enterprise.serialization.v2.entity-ids :as v2.entity-ids]
    [metabase-enterprise.serialization.v2.models :as serdes.models]
    [metabase.app-db.core :as mdb]
+   [metabase.models.resolution :as models.resolution]
    [metabase.models.serialization :as serdes]
    [metabase.test :as mt]
+   [metabase.test.fixtures :as fixtures]
    [metabase.util :as u]
    [metabase.util.connection :as u.conn]
+   [metabase.util.malli.registry :as mr]
    [toucan2.core :as t2]))
 
 (comment
   metabase-enterprise.impersonation.models/keep-me)
+
+(use-fixtures :once
+  (fixtures/initialize :db)
+  (fn [thunk]
+    (doseq [model (keys models.resolution/model->namespace)]
+      (t2/resolve-model model))
+    (thunk)))
 
 (defn- parse-default-value
   "Parse a default value string into a Clojure value.
@@ -37,31 +46,28 @@
                                       serdes.models/inlined-models
                                       serdes.models/excluded-models))]
         (is (= (set known-models)
-               (set (map name (v2.entity-ids/toucan-models)))))))))
+               (set (map name (keys models.resolution/model->namespace)))))))))
 
-(deftest ^:parallel every-model-is-supported-test-2
-  (testing "Serialization support\n"
-    (let [should-have-entity-id (set (concat serdes.models/data-model serdes.models/content))
-          excluded              (set serdes.models/excluded-models)]
-      (doseq [model (v2.entity-ids/toucan-models)]
-        (let [custom-entity-id?   (not= (get-method serdes/entity-id (name model))
-                                        (get-method serdes/entity-id :default))
-              custom-hash-fields? (not= (get-method serdes/hash-fields model)
-                                        (get-method serdes/hash-fields :default))
-              random-entity-id?   (and custom-hash-fields?
-                                       (serdes.backfill/has-entity-id? model))]
-          ;; we're not checking inline-models for anything here, since some of them have (and use) entity_id, like
-          ;; dashcards, and some (ParameterCard) do not
-          (when (contains? should-have-entity-id (name model))
-            (testing (str "Model should either have entity_id or a hash key: " (name model))
-              ;; `not=` is effectively `xor`
-              (is (not= custom-entity-id? random-entity-id?))))
-          (when (contains? excluded (name model))
-            (testing (str "Model shouldn't have entity_id defined: " (name model))
-              (is (not custom-entity-id?))
-              ;; TODO: strip serialization stuff off Pulse*
-              (when-not (#{"Pulse" "PulseChannel" "PulseCard" "User" "PermissionsGroup"} (name model))
-                (is (not random-entity-id?))))))))))
+(deftest ^:parallel timestamps-are-skipped-test
+  (testing "No serialized model exports or loads created_at or updated_at, so an entity serializes the same way on every
+           instance"
+    (doseq [m      (-> (methods serdes/make-spec) (dissoc :default) keys)
+            :let   [{:keys [copy skip transform]} (serdes/make-spec m nil)]
+            column [:created_at :updated_at]]
+      (testing (format "%s.%s" m (name column))
+        (is (not (some #{column} copy)))
+        (is (not (some #{column} skip)) "always skipped, so leave it out of :skip")
+        (is (not (contains? transform column)))))))
+
+(defn- schema-keys
+  "The keys `schema` declares, across every branch of a `:multi`."
+  [schema]
+  (let [schema (mc/deref-all (mr/resolve-schema schema))]
+    (set (if (= :multi (mc/type schema))
+           (for [[_ _ branch] (mc/children schema)
+                 [k]          (mc/entries (mc/deref-all branch))]
+             k)
+           (map first (mc/entries schema))))))
 
 (deftest serialization-complete-spec-test
   (mt/with-empty-h2-app-db!
@@ -75,7 +81,7 @@
               fields (u.conn/app-db-column-types (mdb/app-db) t)
               spec'  (-> (merge (zipmap (:copy spec) (repeat :copy))
                                 (zipmap (:skip spec) (repeat :skip))
-                                (zipmap [:id :updated_at] (repeat :skip)) ; always skipped
+                                (zipmap [:id :created_at :updated_at] (repeat :skip)) ; always skipped
                                 (:transform spec))
                          ;; `nil`s are mostly fields which differ on `opts`
                          (dissoc nil))]
@@ -115,10 +121,17 @@
           (testing "Nested models should declare `parent-ref`\n"
             (doseq [[_nested transform] (filter #(::serdes/nested (second %)) spec')
                     :let                [{:keys [model backward-fk]} transform
-                                         inner-spec (serdes/make-spec (name model) nil)]]
+                                         inner-spec (serdes/make-spec (name model) nil)]
+                    :when               (not (:delete-children! (:opts transform)))]
               (testing (format "%s has %s declared as `parent-ref`" model backward-fk)
                 (is (= (serdes/parent-ref)
                        (get-in inner-spec [:transform backward-fk]))))))
+          (testing "Every serialized key is declared in :schema\n"
+            (let [serialized (concat (:copy spec)
+                                     (for [[k transform] (:transform spec)
+                                           :when (not= (serdes/parent-ref) transform)]
+                                       (:as transform k)))]
+              (is (empty? (remove (schema-keys (:schema spec)) serialized)))))
           (testing ":defaults match actual DB field defaults"
             (let [serialized-fields (set (concat (:copy spec) (keys (:transform spec))))
                   declared-defaults (or (:defaults spec) {})]
@@ -138,7 +151,7 @@
 
 (def ^:private auto-synthesized-fk-targets
   "FK target models whose importers auto-create a stub entity if the target is missing, so
-  they don't have to be declared in `serdes/dependencies`. Everything else MUST be declared
+  they don't have to be declared in `serdes/deserialization-dependencies`. Everything else MUST be declared
   — otherwise `*import-fk*` throws \"Could not find foreign key target\" and aborts the
   whole import (see GDGT-2444 for an example)."
   #{:model/User :model/Table :model/Field})
@@ -174,7 +187,7 @@
 
 (deftest ^:parallel serialization-direct-fk-dependencies-completeness-test
   (testing (str "Every direct FK declared via `(serdes/fk ...)` in a loadable (non-inlined) "
-                "model's `make-spec` is surfaced in that model's `serdes/dependencies` — "
+                "model's `make-spec` is surfaced in that model's `serdes/deserialization-dependencies` — "
                 "otherwise `*import-fk*` will throw \"Could not find foreign key target\" at "
                 "import time (see GDGT-2444).")
     (let [inlined? (set serdes.models/inlined-models)]
@@ -183,7 +196,7 @@
               ;; check applies to the parent's `dependencies`, not theirs. Skipped either
               ;; via the explicit list in `serdes.models/inlined-models` or by detecting a
               ;; nil `generate-path` (the convention for nested-only models like
-              ;; QueryAction / HTTPAction / ImplicitAction).
+              ;; QueryAction / ImplicitAction).
               :when (not (or (inlined? m) (inlined-via-nested? m)))
               :let [fks (->> (:transform (serdes/make-spec m nil))
                              direct-fks
@@ -194,13 +207,13 @@
           (let [entity     (into {:serdes/meta [{:model m :id "self"}]}
                                  (for [[field _] fks]
                                    [field (str "fake-eid-" (name field))]))
-                deps       (set (serdes/dependencies entity))
+                deps       (set (serdes/deserialization-dependencies entity))
                 dep-models (set (keep (comp :model peek) deps))]
             (doseq [[field target] fks]
-              (testing (format "FK `%s` -> `%s` must appear in `(serdes/dependencies)`"
+              (testing (format "FK `%s` -> `%s` must appear in `(serdes/deserialization-dependencies)`"
                                field target)
                 (is (contains? dep-models (name target))
-                    (format (str "`(serdes/dependencies %s)` did not include a `%s` entry "
+                    (format (str "`(serdes/deserialization-dependencies %s)` did not include a `%s` entry "
                                  "when `%s` was populated. Add the FK to the model's "
                                  "`dependencies` method (see Table/Transform for an example).")
                             m (name target) field))))))))))

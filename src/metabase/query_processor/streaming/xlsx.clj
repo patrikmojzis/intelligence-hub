@@ -101,9 +101,27 @@
    (not (seq (dissoc format-settings
                      ::mb.viz/number-style
                      ::mb.viz/number-separators
+                     ::mb.viz/duration-unit
+                     ::mb.viz/duration-style
+                     ::mb.viz/duration-precision
                      ::mb.viz/scale
                      ::mb.viz/prefix
                      ::mb.viz/suffix)))))
+
+(def ^:private duration-format-strings
+  "Format strings for duration columns by style and precision."
+  {"digital" {"minute"      "[h]:mm"
+              "second"      "[h]:mm:ss"
+              "millisecond" "[h]:mm:ss.000"}
+   "narrow"  {"minute"      "[h]\"h \"m\"m\""
+              "second"      "[h]\"h \"m\"m \"s\"s\""
+              "millisecond" "[h]\"h \"m\"m \"s.000\"s\""}})
+
+(defn- duration-format-string
+  "Returns the format string for a duration column, whose cells hold the duration in days."
+  [{::mb.viz/keys [duration-style duration-precision]}]
+  (let [by-precision (get duration-format-strings duration-style (duration-format-strings "digital"))]
+    (get by-precision duration-precision (by-precision "second"))))
 
 (defn- number-format-strings
   "Returns format strings for a number column corresponding to the given settings.
@@ -130,6 +148,9 @@
 
             "decimal"
             base-strings
+
+            "duration"
+            (repeat 2 (duration-format-string format-settings))
 
             (if (and (= number-style "currency")
                      (false? currency-in-header))
@@ -281,10 +302,17 @@
     (.setDataFormat (. data-format getFormat ^String format-string))))
 
 (defn- compute-column-cell-styles
-  "Compute a sequence of cell styles for each column"
-  [^Workbook workbook ^DataFormat data-format viz-settings cols format-rows?]
+  "Compute a sequence of cell styles for each column. When `inline-currency?` is true, currency columns render the
+  symbol in the cell (used for pivot exports, whose measures have no column header to carry it) -- expressed by
+  forcing `currency-in-header` off for the column."
+  [^Workbook workbook ^DataFormat data-format viz-settings cols format-rows? inline-currency?]
   (for [col cols]
-    (let [settings       (streaming.common/viz-settings-for-col col viz-settings)
+    (let [base-settings  (streaming.common/viz-settings-for-col col viz-settings)
+          ;; Scope the override to currency columns only -- injecting `currency-in-header` into a non-currency
+          ;; column's settings would perturb the number-formatting heuristics that inspect the setting keys.
+          settings       (cond-> base-settings
+                           (and inline-currency? (streaming.common/currency-settings? base-settings))
+                           (assoc ::mb.viz/currency-in-header false))
           format-strings (format-settings->format-strings settings col format-rows?)]
       (when (seq format-strings)
         (mapv
@@ -466,6 +494,30 @@
         new-helper (no-style-column-helper (xssfsheet->worksheet xssfsheet))]
     (.set (private-field xssfsheet "columnHelper") xssfsheet new-helper)))
 
+(defn- duration-cell-value
+  "Returns a duration as a number of days, or as text when it is negative, which Excel cannot show as a time."
+  [value {::mb.viz/keys [duration-unit duration-style duration-precision number-separators prefix suffix]}]
+  (let [days               (formatter/duration-days value duration-unit duration-precision)
+        [decimal grouping] (or number-separators ".,")]
+    (if (neg? days)
+      (str prefix
+           (formatter/format-duration value {:unit      duration-unit
+                                             :style     duration-style
+                                             :precision duration-precision
+                                             :decimal   decimal
+                                             :grouping  grouping})
+           suffix)
+      days)))
+
+(defn- cell-value
+  "Returns the value to write to a cell: numbers are scaled, and durations in formatted cells are converted for Excel."
+  [value {::mb.viz/keys [scale number-style], :as settings} styles]
+  (cond
+    (not (number? value))                    value
+    (and styles (= number-style "duration")) (duration-cell-value (* value (or scale 1)) settings)
+    scale                                    (* value scale)
+    :else                                    value))
+
 (defmulti ^:private add-row!
   "Adds a row of values to the spreadsheet. Values with the `scaled` viz setting are scaled prior to being added.
 
@@ -496,9 +548,7 @@
                styles (.next sty-it)
                settings     (streaming.common/viz-settings-for-col col viz-settings)
                ;; value can be a column header (a string), so if the column is scaled, it'll try to do (* "count" 7)
-               scaled-val   (if (and (number? value) (::mb.viz/scale settings))
-                              (* value (::mb.viz/scale settings))
-                              value)
+               scaled-val   (cell-value value settings styles)
                ;; Temporal values are converted into strings in the format-rows QP middleware, which is enabled during
                ;; dashboard subscription/pulse generation. If so, we should parse them here so that formatting is applied.
                parsed-value (or
@@ -528,9 +578,7 @@
                styles (.next sty-it)
                settings     (streaming.common/viz-settings-for-col col viz-settings)
                ;; value can be a column header (a string), so if the column is scaled, it'll try to do (* "count" 7)
-               scaled-val   (if (and (number? value) (::mb.viz/scale settings))
-                              (* value (::mb.viz/scale settings))
-                              value)
+               scaled-val   (cell-value value settings styles)
                ;; Temporal values are converted into strings in the format-rows QP middleware, which is enabled during
                ;; dashboard subscription/pulse generation. If so, we should parse them here so that formatting is applied.
                parsed-value (or
@@ -555,9 +603,7 @@
                  :col   {}})
               ^Cell cell   (.createCell excel-row ^Integer col-idx)
               settings     (streaming.common/viz-settings-for-col col viz-settings)
-              scaled-val   (if (and (number? value) (::mb.viz/scale settings))
-                             (* value (::mb.viz/scale settings))
-                             value)
+              scaled-val   (cell-value value settings styles)
               parsed-value (or (maybe-parse-temporal-value value col)
                                (maybe-parse-coordinate-value value col)
                                scaled-val)]
@@ -656,9 +702,10 @@
    :val-formatters (create-formatters cell-styles cols val-indexes timezone settings format-rows?)})
 
 (defn- generate-styles
-  [workbook viz-settings non-pivot-cols format-rows?]
+  [workbook viz-settings non-pivot-cols format-rows? & {:keys [inline-currency?]}]
   (let [data-format (. ^SXSSFWorkbook workbook createDataFormat)]
-    {:cell-styles (compute-column-cell-styles workbook data-format viz-settings non-pivot-cols format-rows?)
+    {:cell-styles (compute-column-cell-styles workbook data-format viz-settings non-pivot-cols format-rows?
+                                              inline-currency?)
      :typed-cell-styles (compute-typed-cell-styles workbook data-format format-rows?)}))
 
 (defmethod qp.si/streaming-results-writer :xlsx
@@ -726,7 +773,7 @@
                 {:keys [pivot-rows pivot-cols pivot-measures]} pivot-export-options
 
                 {:keys [cell-styles typed-cell-styles]}
-                (generate-styles workbook settings non-pivot-cols format-rows?)
+                (generate-styles workbook settings non-pivot-cols format-rows? :inline-currency? true)
 
                 formatters (make-formatters cell-styles
                                             non-pivot-cols

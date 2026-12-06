@@ -93,10 +93,17 @@
 (deftest exact-https-origin-validation-test
   (are [value expected] (= expected (panda.settings/normalize-service-url value))
     "https://chat.salespanda.app"  "https://chat.salespanda.app"
-    "https://chat.salespanda.app/" "https://chat.salespanda.app"
-    "https://chat.salespanda.app:8443" "https://chat.salespanda.app:8443")
+    "https://chat.salespanda.app/" "https://chat.salespanda.app")
   (are [value] (thrown? clojure.lang.ExceptionInfo (panda.settings/normalize-service-url value))
+    "https://chat.salespanda.app:8443"
+    "https://chat.salespanda.app.example.com"
+    "https://other.example"
     "http://chat.salespanda.app"
     "https://*.salespanda.app"
     "https://chat.salespanda.app/path"
     "https://chat.salespanda.app?query=1"))
+
+(deftest disabled-widget-csp-test
+  (mt/with-temporary-setting-values [panda.settings/panda-chat-enabled false]
+    (with-redefs [panda.settings/configuration-valid? (constantly true)]
+      (is (nil? (panda.settings/csp-origin))))))

@@ -109,6 +109,29 @@
                                        :strategy {:type     "schedule"
                                                   :schedule "0/2 * * * * ?"}}))))))))
 
+(deftest preemptive-refresh-automatically-roundtrip-test
+  (testing "PUT /api/cache serializes refresh_automatically to its own column and GET re-nests it"
+    (mt/with-model-cleanup [:model/CacheConfig]
+      (mt/with-premium-features #{:cache-granular-controls :cache-preemptive}
+        (mt/with-temp [:model/Database db {}
+                       :model/Card     card {:name          "card"
+                                             :database_id   (:id db)
+                                             :dataset_query (lib/native-query (lib-be/application-database-metadata-provider (:id db)) "SELECT 1;")}]
+          (is (mt/user-http-request :crowberto :put 200 "cache/"
+                                    {:model    "question"
+                                     :model_id (:id card)
+                                     :strategy {:type "duration" :duration 24 :unit "hours" :refresh_automatically true}}))
+          (testing "flag is persisted to the top-level CacheConfig column"
+            (is (true? (t2/select-one-fn :refresh_automatically :model/CacheConfig
+                                         :model "question" :model_id (:id card)))))
+          (testing "GET re-nests the flag under strategy"
+            (is (=? {:data [{:model    "question"
+                             :model_id (:id card)
+                             :strategy {:type                  "duration"
+                                        :refresh_automatically true}}]}
+                    (mt/user-http-request :crowberto :get 200 "cache/"
+                                          :model "question" :id (:id card))))))))))
+
 (deftest cache-config-permissions-test
   (mt/with-model-cleanup [:model/CacheConfig]
     (mt/with-premium-features #{:cache-granular-controls :audit-app}
@@ -187,7 +210,7 @@
                                                           :invalidated_at (t/offset-date-time)}]
         (let [run-query!  (fn [card-id & params]
                             (-> (apply mt/user-http-request :crowberto :post 202 (format "card/%d/query" card-id) params)
-                                (select-keys [:cached])))
+                                (select-keys [:cached :data])))
               invalidate! (fn [status & args]
                             (apply mt/user-http-request :crowberto :post status "cache/invalidate" args))]
           (is (=? {:data [{:model "database" :model_id (mt/id)}]}

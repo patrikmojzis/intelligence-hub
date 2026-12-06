@@ -3,6 +3,7 @@ import {
   CreateQuestion,
   InteractiveQuestion,
 } from "@metabase/embedding-sdk-react";
+import { version as hostReactVersion } from "react";
 
 import { SAMPLE_DATABASE } from "e2e/support/cypress_sample_database";
 import { createQuestion, updateSetting } from "e2e/support/helpers";
@@ -29,22 +30,29 @@ type SdkEventData = {
 
 const sdkEventsFromProxyBody = (body: unknown): SdkEventData[] => {
   const rows =
+    // Unjustified type cast. FIXME
     body && Array.isArray((body as { data?: unknown[] }).data)
-      ? (body as { data: Array<{ ue_pr?: string }> }).data
+      ? // Unjustified type cast. FIXME
+        (body as { data: Array<{ ue_pr?: string }> }).data
       : [];
 
-  return rows
-    .map((row) => {
-      try {
-        return JSON.parse(row.ue_pr ?? "");
-      } catch {
-        return null;
-      }
-    })
-    .filter(Boolean)
-    .map((unstruct) => unstruct.data) // unstruct_event -> { schema, data }
-    .filter((selfDescribing) => selfDescribing?.schema === SIMPLE_EVENT_SCHEMA)
-    .map((selfDescribing) => selfDescribing.data as SdkEventData);
+  return (
+    rows
+      .map((row) => {
+        try {
+          return JSON.parse(row.ue_pr ?? "");
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean)
+      .map((unstruct) => unstruct.data) // unstruct_event -> { schema, data }
+      .filter(
+        (selfDescribing) => selfDescribing?.schema === SIMPLE_EVENT_SCHEMA,
+      )
+      // Unjustified type cast. FIXME
+      .map((selfDescribing) => selfDescribing.data as SdkEventData)
+  );
 };
 
 const parseEventDetail = (event: SdkEventData) => {
@@ -115,6 +123,15 @@ describe("scenarios > embedding-sdk > analytics — per-mount component events",
       expect(detail.global.sdk_version, "sdk_version in event_detail").to.be.a(
         "string",
       );
+
+      expect(
+        detail.global.react_version,
+        "react_version in event_detail",
+      ).to.eq(hostReactVersion);
+
+      expect(detail.global.client, "client in event_detail").to.eq(
+        "embedding-sdk-react",
+      );
     });
 
     cy.wrap(capturedEvents).should((events: SdkEventData[]) => {
@@ -122,6 +139,16 @@ describe("scenarios > embedding-sdk > analytics — per-mount component events",
         (event) => event.event === "embedding_sdk_initialized",
       );
       expect(beacon, "global init beacon").to.exist;
+
+      const beaconDetail = parseEventDetail(beacon!);
+      expect(
+        beaconDetail.global.react_version,
+        "react_version in the init beacon",
+      ).to.eq(hostReactVersion);
+
+      expect(beaconDetail.global.client, "client in the init beacon").to.eq(
+        "embedding-sdk-react",
+      );
     });
   });
 

@@ -4,7 +4,7 @@ import {
   type Emoji as EmojiType,
   EmojiPicker as Picker,
 } from "frimousse";
-import { type CSSProperties, type ChangeEvent, useState } from "react";
+import { type ChangeEvent, useState } from "react";
 import { t } from "ttag";
 
 import { ActionIcon, Box, Icon, Paper, Text, TextInput } from "metabase/ui";
@@ -33,7 +33,7 @@ export function EmojiPicker({
   const searchValue = controlledSearch ?? search;
 
   return (
-    <Paper data-testid="emoji-picker" radius="sm">
+    <Paper data-testid="emoji-picker" radius="xs">
       <Picker.Root
         className={S.root}
         emojibaseUrl={EMOJIBASE_URL}
@@ -104,13 +104,14 @@ function Emoji({
       component="button"
       w="2rem"
       fz="1.25rem"
+      // Unjustified type cast. FIXME
       ref={ref as React.RefObject<HTMLButtonElement>}
       data-emoji={emoji.emoji}
       styles={{
         root: {
           // for colored backgrounds
           "--emoji": `"${emoji.emoji}"`,
-        } as CSSProperties,
+        },
       }}
       {...props}
     >

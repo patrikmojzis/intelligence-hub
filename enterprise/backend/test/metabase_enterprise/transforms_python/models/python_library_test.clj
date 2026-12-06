@@ -2,9 +2,12 @@
   (:require
    [clojure.test :refer :all]
    [metabase-enterprise.transforms-python.models.python-library :as python-library]
+   [metabase.test.fixtures :as fixtures]
    [toucan2.core :as t2]))
 
 (set! *warn-on-reflection* true)
+
+(use-fixtures :once (fixtures/initialize :db))
 
 (deftest update-python-library-source-test
   (testing "update-python-library-source!"
@@ -71,3 +74,12 @@
       (is (=? {:source "def test(): pass"
                :path "common.py"}
               (python-library/get-python-library-by-path "common"))))))
+
+(deftest recreated-library-is-the-built-in-one-test
+  (testing "A recreated common.py takes the built-in entity_id"
+    (doseq [source ["" "def f(): pass"]]
+      (testing (pr-str source)
+        (t2/delete! :model/PythonLibrary)
+        (python-library/update-python-library-source! "common" source)
+        (is (=? {:entity_id python-library/builtin-entity-id :source source}
+                (t2/select-one :model/PythonLibrary :path "common.py")))))))

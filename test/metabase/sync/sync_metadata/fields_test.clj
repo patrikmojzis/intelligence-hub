@@ -9,6 +9,7 @@
    [metabase.driver.sql-jdbc.connection :as sql-jdbc.conn]
    [metabase.query-processor.test :as qp]
    [metabase.sync.core :as sync]
+   [metabase.sync.db :as sync.db]
    [metabase.sync.sync-metadata :as sync-metadata]
    [metabase.sync.sync-metadata.fields :as sync-fields]
    [metabase.sync.sync-metadata.fks :as sync-fks]
@@ -19,6 +20,7 @@
    [metabase.test.data.one-off-dbs :as one-off-dbs]
    [metabase.test.mock.toucanery :as toucanery]
    [metabase.util :as u]
+   [metabase.warehouse-schema.models.field-user-settings :as field-user-settings]
    [toucan2.connection :as t2.connection]
    [toucan2.core :as t2]))
 
@@ -137,8 +139,8 @@
                                    :table_id [:in tables]))
             field-to-drop   (t2/select-one :model/Field :name "example_name" :table_id [:in tables])
             field-to-update (get-field-to-update)]
-        (t2/update! :model/Field (u/the-id field-to-update) {:semantic_type      :type/FK
-                                                             :fk_target_field_id (u/the-id field-to-drop)})
+        (t2/update! :model/Field :id (u/the-id field-to-update) {:semantic_type      :type/FK
+                                                                 :fk_target_field_id (u/the-id field-to-drop)})
         ;; get the field before sync
         (let [field-before-sync (get-field-to-update)]
           ;; ok cool! now delete one of those columns...
@@ -167,11 +169,14 @@
           (mt/user-http-request :crowberto :put 200 (format "field/%d" (:id field)) {:coercion_strategy :Coercion/String->Integer})
           (sync/sync-database! db)
           (is (=? {:effective_type :type/Integer :coercion_strategy :Coercion/String->Integer}
-                  (t2/select-one :model/Field :name "string_tbc_int_col")))
+                  (t2/select-one :model/Field :id (:id field))))
           (jdbc/execute! db-spec ["ALTER TABLE \"base_type_change_test\" ALTER COLUMN \"string_tbc_int_col\" TYPE int USING \"string_tbc_int_col\"::integer;"])
           (sync/sync-database! db)
-          (is (=? {:coercion_strategy nil}
-                  (t2/select-one :model/Field :name "string_tbc_int_col"))))))))
+          (testing "the base type change unsets the user's coercion, on the Field and for the user"
+            (is (=? {:coercion_strategy nil}
+                    (t2/select-one :model/Field :id (:id field))))
+            (is (=? {:coercion_strategy nil :effective_type :type/Integer}
+                    (t2/select-one :model/Field :id (:id field))))))))))
 
 (deftest dont-show-deleted-fields-test
   (testing "make sure deleted fields doesn't show up in `:fields` of a table"
@@ -221,7 +226,7 @@
                   :semantic_type  :type/PK}
                  (get-pk-details))))
         (testing "Clear out the semantic type"
-          (t2/update! :model/Field (mt/id :venues :id) {:semantic_type nil})
+          (t2/update! :model/Field :id (mt/id :venues :id) {:semantic_type nil})
           (is (= {:database_is_pk true
                   :semantic_type  nil}
                  (get-pk-details))))
@@ -231,12 +236,12 @@
                   :semantic_type  :type/PK}
                  (get-pk-details))))
         (testing "sync-table! should *not* change the semantic type of fields that are marked with a different type"
-          (t2/update! :model/Field (mt/id :venues :id) {:semantic_type :type/Latitude})
+          (t2/update! :model/Field :id (mt/id :venues :id) {:semantic_type :type/Latitude})
           (is (= {:database_is_pk true
                   :semantic_type  :type/Latitude}
                  (get-pk-details))))
         (testing "Make sure that sync-table runs set-table-pks-if-needed!"
-          (t2/update! :model/Field (mt/id :venues :id) {:semantic_type nil})
+          (t2/update! :model/Field :id (mt/id :venues :id) {:semantic_type nil})
           (sync/sync-table! (t2/select-one :model/Table :id (mt/id :venues)))
           (is (= {:database_is_pk true
                   :semantic_type  :type/PK}
@@ -270,7 +275,7 @@
           []]]
         (let [db (mt/db)
               db-spec (sql-jdbc.conn/db->pooled-connection-spec db)
-              get-fk #(t2/select-one :model/Field (mt/id :country :continent_id))]
+              get-fk #(t2/select-one :model/Field :id (mt/id :country :continent_id))]
           ;; 1. add FK relationship in the database targeting continent_1
           (jdbc/execute! db-spec "ALTER TABLE country ADD CONSTRAINT country_continent_id_fkey FOREIGN KEY (continent_id) REFERENCES continent_1(id);")
           (sync/sync-database! db {:scan :schema})
@@ -312,7 +317,7 @@
                   :semantic-type     :type/FK
                   :fk-target-exists? true}
                  (state))))
-        (t2/update! :model/Field (mt/id :checkins :user_id) {:semantic_type nil, :fk_target_field_id nil})
+        (t2/update! :model/Field :id (mt/id :checkins :user_id) {:semantic_type nil, :fk_target_field_id nil})
         (testing "after"
           (is (= {:step-info         {:total-fks 6, :updated-fks 1, :total-failed 0}
                   :task-details      {:total-fks 6, :updated-fks 1, :total-failed 0}
@@ -321,13 +326,12 @@
                  (state))))))))
 
 (deftest sync-table-fks-test2
-  (testing "Check that sync-table! causes FKs to be left alone if they'd override user-set values"
+  (testing "Check that sync-table! leaves user-set semantic type alone"
     (mt/with-temp-copy-of-db
       (letfn [(state []
                 (let [{:keys                  [step-info]
                        {:keys [task_details]} :task-history}     (sync.util-test/sync-database! "sync-fks" (mt/db))
-                      {:keys [semantic_type fk_target_field_id]} (t2/select-one [:model/Field :semantic_type :fk_target_field_id]
-                                                                                :id (mt/id :checkins :user_id))]
+                      {:keys [semantic_type fk_target_field_id]} (t2/select-one :model/Field :id (mt/id :checkins :user_id))]
                   {:step-info         (sync.util-test/only-step-keys step-info)
                    :task-details      task_details
                    :semantic-type     semantic_type
@@ -469,7 +473,7 @@
                   (mapv :visibility_type)
                   frequencies)))
       ;; remove cruft column directive:
-      (t2/update! :model/Database (u/the-id db) {:settings {:auto-cruft-columns []}})
+      (t2/update! :model/Database :id (u/the-id db) {:settings {:auto-cruft-columns []}})
       (sync-metadata/sync-db-metadata! db)
       (is (= {:details-only 12}
              (->> (db->fields db)
@@ -486,8 +490,8 @@
                  :preview_display true}
                 details-field)
             "before auto-cruft: field has default visibility and preview_display")
-        (t2/update! :model/Database (u/the-id db) {:settings {:auto-cruft-columns ["details"]}})
-        (sync-metadata/sync-db-metadata! (t2/select-one :model/Database (u/the-id db)))
+        (t2/update! :model/Database :id (u/the-id db) {:settings {:auto-cruft-columns ["details"]}})
+        (sync-metadata/sync-db-metadata! (t2/select-one :model/Database :id (u/the-id db)))
         (is (=? {:visibility_type :details-only
                  :preview_display false}
                 (t2/select-one :model/Field :id (:id details-field)))
@@ -528,14 +532,34 @@
             (let [table-id (t2/select-one-pk :model/Table :db_id (u/the-id database) :name "test_table")
                   field-id (t2/select-one-pk :model/Field :table_id table-id :name "something")]
               (mt/user-http-request :crowberto :put 200 (format "field/%d" field-id) {:visibility_type :normal})
-              (let [field-after-manual-change (t2/select-one :model/Field :id field-id)]
-                (is (= :normal (:visibility_type field-after-manual-change))
-                    "Manual change should set visibility_type to :normal")))
+              (is (= :normal (:visibility_type (t2/select-one :model/Field :id field-id)))
+                  "Manual change should set visibility_type to :normal"))
             (sync/sync-database! database)
             (let [table-id (t2/select-one-pk :model/Table :db_id (u/the-id database) :name "test_table")
-                  field-after-second-sync (t2/select-one :model/Field :table_id table-id :name "something")]
-              (is (= :normal (:visibility_type field-after-second-sync))
+                  field-id (t2/select-one-pk :model/Field :table_id table-id :name "something")]
+              (is (= :normal (:visibility_type (t2/select-one :model/Field :id field-id)))
                   "Second sync should preserve manually set :normal visibility_type"))))))))
+
+(deftest hiding-a-case-variant-table-leaves-the-other-tables-fields-alone-test
+  (testing "hiding one of two tables whose names differ only in case does not move its columns onto the other"
+    (mt/test-driver :postgres
+      (tx/drop-if-exists-and-create-db! driver/*driver* "hidden_case_variant_table_test")
+      (let [details (mt/dbdef->connection-details :postgres :db {:database-name "hidden_case_variant_table_test"})
+            spec    (sql-jdbc.conn/connection-details->spec :postgres details)]
+        (doseq [statement ["CREATE TABLE \"Foo\" (a INT, b INT);"
+                           "CREATE TABLE \"foo\" (x INT, y INT);"]]
+          (jdbc/execute! spec [statement]))
+        (doseq [[hidden visible expected] [["foo" "Foo" {"a" true, "b" true}]
+                                           ["Foo" "foo" {"x" true, "y" true}]]]
+          (testing (format "hiding %s" hidden)
+            (mt/with-temp [:model/Database database {:engine :postgres, :details details}]
+              (sync-metadata/sync-db-metadata! database)
+              (let [table-id       #(t2/select-one-pk :model/Table :db_id (u/the-id database) :name %)
+                    active-by-name #(t2/select-fn->fn :name :active :model/Field :table_id (table-id %))]
+                (is (= expected (active-by-name visible)))
+                (mt/user-http-request :crowberto :put 200 (format "table/%d" (table-id hidden)) {:visibility_type "hidden"})
+                (sync-metadata/sync-db-metadata! database)
+                (is (= expected (active-by-name visible)))))))))))
 
 (deftest user-set-fks-are-preserved-by-sync-test
   (testing "Check that sync-table! doesn't remove user-set FKs during normal sync operations"
@@ -553,14 +577,28 @@
         (testing "should not have FK relationship"
           (is (nil? (:fk_target_field_id flocks-example-bird-name-field)))
           (is (not= :type/FK (:semantic_type flocks-example-bird-name-field))))
-        (t2/update! :model/Field (u/the-id flocks-example-bird-name-field)
-                    {:semantic_type :type/FK
-                     :fk_target_field_id (u/the-id birds-example-name-field)})
+        (field-user-settings/upsert-field-user-settings!
+         {:id (u/the-id flocks-example-bird-name-field)}
+         {:semantic_type :type/FK
+          :fk_target_field_id (u/the-id birds-example-name-field)})
         (testing "after sync, user-set FK is preserved"
           (sync/sync-database! (mt/db))
           (let [field-after-sync (t2/select-one :model/Field :id (u/the-id flocks-example-bird-name-field))]
             (is (= :type/FK (:semantic_type field-after-sync)))
             (is (= (u/the-id birds-example-name-field) (:fk_target_field_id field-after-sync)))))))))
+
+(deftest mark-fk-keeps-user-set-columns-test
+  (testing "sync marks a foreign key to a primary key whose semantic type a user set, and keeps the FK's own user values"
+    (mt/with-temp [:model/Database {db-id :id}    {}
+                   :model/Table    {pk-table :id} {:db_id db-id :name "pk_table" :schema "s"}
+                   :model/Table    {fk-table :id} {:db_id db-id :name "fk_table" :schema "s"}
+                   :model/Field    {pk-id :id}    {:table_id pk-table :name "id"}
+                   :model/Field    {fk-id :id :as fk-field} {:table_id fk-table :name "pk_id" :has_field_values :auto-list}]
+      (field-user-settings/upsert-field-user-settings! {:id pk-id} {:semantic_type :type/PK})
+      (field-user-settings/upsert-field-user-settings! fk-field {:has_field_values :auto-list})
+      (is (= 1 (sync.db/mark-fk! db-id "s" "fk_table" "pk_id" "s" "pk_table" "id")))
+      (is (=? {:fk_target_field_id pk-id :semantic_type :type/FK :has_field_values :auto-list}
+              (t2/select-one :model/Field :id fk-id))))))
 
 (deftest database-default-test
   (with-test-db
@@ -591,3 +629,80 @@
             {a "A", b "B"} (u/index-by :name (t2/select :model/Field :table_id (:id table)))]
         (is (true? (:database_is_nullable a)))
         (is (false? (:database_is_nullable b)))))))
+
+(deftest data-sensitivity-survives-sync-test
+  (testing "user-set data_sensitivity is written to Field and survives full sync"
+    (mt/with-temp-test-data [["sens_table"
+                              [{:field-name "email", :base-type :type/Text}]
+                              [["ngoc@metabase.com"]]]]
+      (let [db       (mt/db)
+            field-id (mt/id :sens_table :email)
+            field    #(t2/select-one-fn :data_sensitivity :model/Field :id field-id)
+            mirror   #(t2/select-one-fn :data_sensitivity :model/FieldUserSettings :field_id field-id)]
+        (testing "a freshly synced field is unclassified and has no user-settings row"
+          (is (nil? (field)))
+          (is (not (t2/exists? :model/FieldUserSettings :field_id field-id))))
+        (mt/user-http-request :crowberto :put 200 (format "field/%d" field-id) {:data_sensitivity "PII"})
+        (testing "after full sync, Field and its settings keep user's label"
+          (sync/sync-database! db)
+          (is (= :PII (field)))
+          (is (= :PII (mirror))))))))
+
+(deftest data-sensitivity-classifier-respects-user-label-test
+  (testing "user-set data_sensitivity survives classifier"
+    (mt/with-temp-test-data [["app_users"
+                              [{:field-name "email", :base-type :type/Text}
+                               {:field-name "ssn", :base-type :type/Text}
+                               {:field-name "notes", :base-type :type/Text}]
+                              [["ngoc@metabase.com" "123-45-6789" "called back twice"]]]]
+      (let [field  #(t2/select-one-fn :data_sensitivity :model/Field :id (mt/id :app_users %))
+            mirror #(t2/select-one-fn :data_sensitivity :model/FieldUserSettings :field_id (mt/id :app_users %))]
+        (mt/user-http-request :crowberto :put 200 (format "field/%d" (mt/id :app_users :email)) {:data_sensitivity "PUBLIC"})
+        (is (nil? (field :ssn)))
+        (mt/with-temporary-setting-values [data-sensitivity-scan-enabled true]
+          (sync/sync-database! (mt/db)))
+        (testing "user's PUBLIC label on email stays on Field and in its settings"
+          (is (= :PUBLIC (field :email)))
+          (is (= :PUBLIC (mirror :email))))
+        (testing "the classifier labels the unlabeled siblings without creating mirror rows"
+          (is (= :PII (field :ssn)))
+          (is (= :PUBLIC (field :notes)))
+          (is (nil? (mirror :ssn)))
+          (is (nil? (mirror :notes))))))))
+
+(deftest data-sensitivity-survives-column-drop-and-readd-test
+  (testing "a user-set data_sensitivity survives the warehouse column being dropped and added back"
+    (mt/with-temp-test-data [["readd_table"
+                              [{:field-name "email", :base-type :type/Text}]
+                              [["ngoc@metabase.com"]]]]
+      (try
+        (let [db       (mt/db)
+              db-spec  (sql-jdbc.conn/db->pooled-connection-spec db)
+              field-id (mt/id :readd_table :email)
+              field    #(t2/select-one [:model/Field :active :data_sensitivity] :id field-id)
+              mirror   #(t2/select-one-fn :data_sensitivity :model/FieldUserSettings :field_id field-id)]
+          (mt/user-http-request :crowberto :put 200 (format "field/%d" field-id) {:data_sensitivity "PHI"})
+          (jdbc/execute! db-spec ["ALTER TABLE \"READD_TABLE\" DROP COLUMN \"EMAIL\";"])
+          (sync/sync-database! db)
+          (testing "field is inactive while column is gone, and keeps its label"
+            (is (=? {:active false, :data_sensitivity :PHI} (field)))
+            (is (= :PHI (mirror))))
+          (jdbc/execute! db-spec ["ALTER TABLE \"READD_TABLE\" ADD COLUMN \"EMAIL\" VARCHAR;"])
+          (sync/sync-database! db)
+          (testing "same Field row is reactivated and still keeps its label"
+            (is (=? {:active true, :data_sensitivity :PHI} (field)))
+            (is (= :PHI (mirror)))))
+        (finally
+          (t2/delete! :model/Database :id (mt/id)))))))
+
+(deftest sync-keeps-custom-field-order-test
+  (testing "sync keeps positions of table whose field order users set to custom (#86100)"
+    (mt/test-driver :h2
+      (mt/with-temp-copy-of-db
+        (let [table-id     (mt/id :venues)
+              custom-order (vec (reverse (t2/select-pks-vec :model/Field :table_id table-id {:order-by [:database_position]})))
+              field-order  #(t2/select-pks-vec :model/Field :table_id table-id {:order-by [:position]})]
+          (mt/user-http-request :crowberto :put 200 (format "table/%d/fields/order" table-id) custom-order)
+          (dotimes [_ 2]
+            (is (= custom-order (field-order)))
+            (sync-fields/sync-fields-for-table! (t2/select-one :model/Table :id table-id))))))))

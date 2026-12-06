@@ -42,6 +42,16 @@
 
 (driver/register! :databricks, :parent :hive-like)
 
+(defmethod driver/host-carrying-parameters :databricks
+  [_driver]
+  ["ProxyHost" "CFProxyHost" "OAuth2ConnAuthAuthorizeEndpoint" "OAuth2ConnAuthTokenEndpoint"
+   "OAuth2AuthorizationEndPoint" "OAuth2TokenEndpoint" "OAuthDiscoveryURL" "OIDCDiscoveryEndpoint"])
+
+(defmethod driver/non-host-parameters :databricks
+  [_driver]
+  ["ProxyPort" "CFProxyPort" "UseProxy" "UseCFProxy" "UseSystemProxy" "ProxyIgnoreList" "OAuth2RedirectUrlPort"
+   "EnableOIDCDiscovery" "OAuthDiscoveryMode"])
+
 (doseq [[feature supported?] {:basic-aggregations              true
                               :binning                         true
                               :database-routing                true
@@ -65,11 +75,19 @@
     ((get-method sql-jdbc.sync/database-type->base-type :hive-like)
      driver database-type)))
 
-(defmethod driver/validate-db-details! :databricks
-  [_driver details]
-  (when-let [opts (not-empty (:additional-options details))]
-    (when (re-find #"(?i)VolumeOperationAllowedLocalPaths" opts)
-      (throw (Exception. "Potentially dangerous keys in connection details")))))
+(defmethod driver/disallowed-connection-parameters :databricks
+  [driver]
+  (into ((get-method driver/disallowed-connection-parameters :sql-jdbc) driver)
+        [;; Lets volume `PUT` and `GET` read and write local files
+         "VolumeOperationAllowedLocalPaths"
+         ;; Older spelling of `VolumeOperationAllowedLocalPaths`, which the client still honors
+         "StagingAllowedLocalPaths"
+         ;; Reads Google credentials from a local file
+         "GoogleCredentialsFile"
+         ;; Reads a private key from a local file
+         "Auth_JWT_Key_File"
+         ;; Writes the driver log to a chosen local directory
+         "LogPath"]))
 
 (defn- catalog-present?
   [jdbc-spec catalog]
@@ -153,11 +171,12 @@
 (defn- schema-names-filter [schema-names multi-level-schema catalog-column schema-column]
   (when schema-names
     (if multi-level-schema
-      [:in [:composite catalog-column schema-column]
-       (map (comp (fn [catalog+schema]
-                    (into [:composite] catalog+schema))
-                  split-catalog+schema)
-            schema-names)]
+      ;; Use OR / AND because they are faster than IN for tuples on Databricks
+      (into [:or]
+            (map (fn [schema-name]
+                   (let [[catalog schema] (split-catalog+schema schema-name)]
+                     [:and [:= catalog-column catalog] [:= schema-column schema]])))
+            schema-names)
       [:in schema-column schema-names])))
 
 (defmethod sql-jdbc.sync/describe-fields-sql :databricks
@@ -277,7 +296,11 @@
          :HttpPath       http-path
          :UserAgentEntry (format "Metabase/%s" (:tag driver-api/mb-version-info))
          :UseNativeQuery 1
-         :UseThriftClient 0}]
+         :UseThriftClient (if-let [[_ use-thrift] (and additional-options
+                                                       (re-matches #"UseThriftClient=(.*)"
+                                                                   additional-options))]
+                            (parse-long use-thrift)
+                            0)}]
     (merge base-spec
            (when log-level
              {:LogLevel log-level})
@@ -500,8 +523,8 @@
   (sql.qp/->integer-with-round driver value))
 
 (defmethod sql.qp/->honeysql [:databricks ::sql.qp/cast-to-text]
-  [driver [_ expr]]
-  (sql.qp/->honeysql driver [::sql.qp/cast expr "string"]))
+  [driver [_ _opts expr]]
+  (sql.qp/->honeysql driver [::sql.qp/cast {} expr "string"]))
 
 (defmethod sql-jdbc/impl-table-known-to-not-exist? :databricks
   [_ e]

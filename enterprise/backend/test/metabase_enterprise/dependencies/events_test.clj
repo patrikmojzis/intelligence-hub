@@ -72,7 +72,7 @@
                  (into #{} (map #(dissoc % :id)
                                 (t2/select :model/Dependency :from_entity_id dashboard-id :from_entity_type :dashboard)))))
          (t2/delete! :model/DashboardCard :id basic-dashcard-id)
-         (t2/update! :model/Dashboard dashboard-id {:parameters []})
+         (t2/update! :model/Dashboard :id dashboard-id {:parameters []})
          (mt/with-temp [:model/Card {scalar-card-id :id} {:dataset_query (-> (lib/query mp products)
                                                                              (lib/aggregate (lib/count)))
                                                           :display :scalar}
@@ -148,7 +148,7 @@
                         :to_entity_id column-click-target-dashboard-id}}
                      (into #{} (map #(dissoc % :id)
                                     (t2/select :model/Dependency :from_entity_id dashboard-id :from_entity_type :dashboard)))))
-             (t2/delete! :model/Dashboard dashboard-id)
+             (t2/delete! :model/Dashboard :id dashboard-id)
              (events/publish-event! :event/dashboard-delete {:object updated-dashboard :user-id api/*current-user-id*})
              (is (empty? (t2/select :model/Dependency :from_entity_id dashboard-id :from_entity_type :dashboard))))))))))
 
@@ -165,10 +165,10 @@
                                                                         :document {:type "doc"
                                                                                    :content [{:type "paragraph"
                                                                                               :content [{:type "smartLink"
-                                                                                                         :attrs {:entityId card-id
-                                                                                                                 :model "card"}}]}
+                                                                                                         :attrs {"entityId" card-id
+                                                                                                                 "model" "card"}}]}
                                                                                              {:type "cardEmbed"
-                                                                                              :attrs {:id embedded-card-id}}]}}]
+                                                                                              :attrs {"id" embedded-card-id}}]}}]
            (events/publish-event! :event/document-create {:object document :user-id api/*current-user-id*})
            (assert-stale :document document-id)
            (deps.test/synchronously-run-backfill!)
@@ -185,12 +185,12 @@
            (let [updated-doc (assoc document :document {:type "doc"
                                                         :content [{:type "paragraph"
                                                                    :content [{:type "smartLink"
-                                                                              :attrs {:entityId dashboard-id
-                                                                                      :model "dashboard"}}
+                                                                              :attrs {"entityId" dashboard-id
+                                                                                      "model" "dashboard"}}
                                                                              {:type "smartLink"
-                                                                              :attrs {:entityId products-id
-                                                                                      :model "table"}}]}]})]
-             (t2/update! :model/Document document-id updated-doc)
+                                                                              :attrs {"entityId" products-id
+                                                                                      "model" "table"}}]}]})]
+             (t2/update! :model/Document :id document-id updated-doc)
              (events/publish-event! :event/document-update {:object updated-doc :user-id api/*current-user-id*})
              (deps.test/synchronously-run-backfill!)
              (is (=? #{{:from_entity_type :document
@@ -203,7 +203,7 @@
                         :to_entity_id products-id}}
                      (into #{} (map #(dissoc % :id)
                                     (t2/select :model/Dependency :from_entity_id document-id :from_entity_type :document)))))
-             (t2/delete! :model/Document document-id)
+             (t2/delete! :model/Document :id document-id)
              (events/publish-event! :event/document-delete {:object document :user-id api/*current-user-id*})
              (is (empty? (t2/select :model/Dependency :from_entity_id document-id :from_entity_type :document))))))))))
 
@@ -226,7 +226,7 @@
                     :to_entity_id card1-id}}
                  (into #{} (map #(dissoc % :id)
                                 (t2/select :model/Dependency :from_entity_id sandbox-id :from_entity_type :sandbox)))))
-         (t2/update! :model/Sandbox sandbox-id (assoc sandbox :card_id card2-id))
+         (t2/update! :model/Sandbox :id sandbox-id (assoc sandbox :card_id card2-id))
          (let [updated-sandbox (t2/select-one :model/Sandbox :id sandbox-id)]
            (events/publish-event! :event/sandbox-update {:object updated-sandbox :user-id api/*current-user-id*})
            (deps.test/synchronously-run-backfill!)
@@ -236,7 +236,7 @@
                       :to_entity_id card2-id}}
                    (into #{} (map #(dissoc % :id)
                                   (t2/select :model/Dependency :from_entity_id sandbox-id :from_entity_type :sandbox)))))
-           (t2/delete! :model/Sandbox sandbox-id)
+           (t2/delete! :model/Sandbox :id sandbox-id)
            (events/publish-event! :event/sandbox-delete {:object sandbox :user-id api/*current-user-id*})
            (is (empty? (t2/select :model/Dependency :from_entity_id sandbox-id :from_entity_type :sandbox)))))))))
 
@@ -253,6 +253,38 @@
                            :to_entity_type :table :to_entity_id (mt/id :products)))
            (events/publish-event! :event/card-update {:object card :previous-object card :user-id api/*current-user-id*})
            (assert-stale :card card-id)))))))
+
+(deftest metric-dimensions-update-marks-stale-and-includes-mapped-table-test
+  (testing "a metric dimension write marks the metric card stale and recomputes deps, including mapped-dimension tables"
+    (run-with-dependencies-setup!
+     (fn [mp]
+       (let [base (-> (lib/query mp (lib.metadata/table mp (mt/id :venues)))
+                      (lib/aggregate (lib/count)))]
+         (mt/with-temp [:model/Card {card-id :id} {:type :metric :dataset_query base}]
+           ;; Set the mappings after insert: a freshly-inserted metric with nil `:dimensions` counts as
+           ;; uncurated, so the after-insert dimension auto-sync would seed dimensions from the query and
+           ;; overwrite mappings passed to with-temp. A plain update sticks — the after-update hook only
+           ;; re-syncs when `:dataset_query` changes.
+           ;; The dimension endpoints announce their writes as card updates; see
+           ;; [[metabase.metrics.api/notify-dimensions-changed!]].
+           (let [before (t2/select-one :model/Card :id card-id)]
+             (t2/update! :model/Card :id card-id
+                         {:dimension_mappings [{:type         :table
+                                                :dimension-id "550e8400-e29b-41d4-a716-446655440000"
+                                                :table-id     (mt/id :categories)
+                                                :target       [:field {} (mt/id :categories :name)]}]})
+             (events/publish-event! :event/card-update
+                                    {:object          (t2/select-one :model/Card :id card-id)
+                                     :previous-object before
+                                     :user-id         api/*current-user-id*}))
+           (assert-stale :card card-id)
+           (deps.test/synchronously-run-backfill!)
+           (is (t2/exists? :model/Dependency :from_entity_type :card :from_entity_id card-id
+                           :to_entity_type :table :to_entity_id (mt/id :categories))
+               "the mapped dimension's table becomes a dependency")
+           (is (t2/exists? :model/Dependency :from_entity_type :card :from_entity_id card-id
+                           :to_entity_type :table :to_entity_id (mt/id :venues))
+               "the query's own table remains a dependency")))))))
 
 (deftest snippet-marks-stale-on-create-update-test
   (testing "Snippet create/update events mark the entity stale in dependency_status"
@@ -279,7 +311,7 @@
            (is (not (t2/exists? :model/DependencyStatus :entity_type :card :entity_id card-id :stale true))
                "Entity should not be marked stale when mark-stale! fails")))))))
 
-(deftest ^:sequential native-transform-updates-dependencies-test
+(deftest ^:synchronized native-transform-updates-dependencies-test
   (testing "native transform update events trigger dependency calculations"
     (run-with-dependencies-setup!
      (fn [mp]
@@ -295,7 +327,7 @@
                      :to_entity_id (mt/id :orders)}]
                    (t2/select :model/Dependency :from_entity_id transform-id :from_entity_type :transform)))))))))
 
-(deftest ^:sequential mbql-transform-updates-dependencies-test
+(deftest ^:synchronized mbql-transform-updates-dependencies-test
   (testing "mbql transform update events trigger dependency calculations"
     (run-with-dependencies-setup!
      (fn [mp]
@@ -311,7 +343,7 @@
                      :to_entity_id (mt/id :orders)}]
                    (t2/select :model/Dependency :from_entity_id transform-id :from_entity_type :transform)))))))))
 
-(deftest ^:sequential python-transform-updates-dependencies-test
+(deftest ^:synchronized python-transform-updates-dependencies-test
   (testing "python transform update events trigger dependency calculations"
     (run-with-dependencies-setup!
      (fn [_]
@@ -334,50 +366,7 @@
                      :to_entity_id (mt/id :orders)}]
                    (t2/select :model/Dependency :from_entity_id transform-id :from_entity_type :transform)))))))))
 
-(deftest ^:sequential database-delete-marks-source-transforms-stale-test
-  (testing "deleting a database marks its source transforms' analysis findings stale so they surface on /dependency-diagnostics/broken (GDGT-2447)"
-    (run-with-dependencies-setup!
-     (fn [_mp]
-       (mt/with-temp [:model/Database {db-id :id} {}
-                      :model/Transform {transform-id :id}
-                      {:source {:type :query
-                                :query {:database db-id
-                                        :type :native
-                                        :native {:query "SELECT 1"}}}
-                       :target {:schema "public" :name "out" :type :table}}
-                      :model/AnalysisFinding _ {:analyzed_entity_type :transform
-                                                :analyzed_entity_id transform-id
-                                                :result true
-                                                :stale false
-                                                :analysis_version models.analysis-finding/*current-analysis-finding-version*
-                                                :analyzed_at :%now}]
-         (is (false? (t2/select-one-fn :stale :model/AnalysisFinding
-                                       :analyzed_entity_type :transform
-                                       :analyzed_entity_id transform-id))
-             "baseline: existing finding is fresh")
-         (t2/delete! :model/Database db-id)
-         (is (nil? (t2/select-one :model/Database db-id))
-             "the Database row is actually gone")
-         (is (true? (t2/select-one-fn :stale :model/AnalysisFinding
-                                      :analyzed_entity_type :transform
-                                      :analyzed_entity_id transform-id))
-             "after db-delete the transform's finding is marked stale")
-         (testing "and re-running the entity-check job flips :result false so the transform shows on broken-diagnostics"
-           (#'task.entity-check/check-entities!)
-           (let [{:keys [stale result]} (t2/select-one :model/AnalysisFinding
-                                                       :analyzed_entity_type :transform
-                                                       :analyzed_entity_id transform-id)]
-             (is (false? stale))
-             (is (false? result)))
-           (testing "an analysis_finding_error row points the transform at itself so the diagnostics page (`/graph/breaking`) surfaces it"
-             (is (=? {:source_entity_type :transform
-                      :source_entity_id   transform-id
-                      :error_type         :validation-exception-error}
-                     (t2/select-one :model/AnalysisFindingError
-                                    :analyzed_entity_type :transform
-                                    :analyzed_entity_id transform-id))))))))))
-
-(deftest ^:sequential transform-run-updates-dependencies-test
+(deftest ^:synchronized transform-run-updates-dependencies-test
   (testing "transform run events trigger dependency calculations"
     (run-with-dependencies-setup!
      (fn [_]
@@ -396,7 +385,7 @@
                      :to_entity_id transform-id}]
                    (t2/select :model/Dependency :to_entity_id transform-id :to_entity_type :transform)))))))))
 
-(deftest ^:sequential python-transform-update-handles-downstream-dependencies-test
+(deftest ^:synchronized python-transform-update-handles-downstream-dependencies-test
   (testing "python transform update events handles downstream dependencies"
     (run-with-dependencies-setup!
      (fn [_]
@@ -437,7 +426,7 @@
                        :to_entity_id transform-id}]
                      (t2/select :model/Dependency :to_entity_id transform-id :to_entity_type :transform))))
            (testing "changing target update"
-             (t2/update! :model/Transform transform-id {:target (assoc target :name "test_table2")})
+             (t2/update! :model/Transform :id transform-id {:target (assoc target :name "test_table2")})
              (let [updated (t2/select-one :model/Transform :id transform-id)]
                (events/publish-event! :event/update-transform
                                       {:object updated
@@ -446,7 +435,7 @@
                (is (empty?
                     (t2/select :model/Dependency :to_entity_id transform-id :to_entity_type :transform)))))))))))
 
-(deftest ^:sequential query-transform-update-handles-downstream-dependencies-test
+(deftest ^:synchronized query-transform-update-handles-downstream-dependencies-test
   (testing "query transform update events handles downstream dependencies"
     (run-with-dependencies-setup!
      (fn [mp]
@@ -479,7 +468,7 @@
                        :to_entity_id transform-id}]
                      (t2/select :model/Dependency :to_entity_id transform-id :to_entity_type :transform))))
            (testing "changing target update"
-             (t2/update! :model/Transform transform-id {:target (assoc target :name "test_table2")})
+             (t2/update! :model/Transform :id transform-id {:target (assoc target :name "test_table2")})
              (let [updated (t2/select-one :model/Transform :id transform-id)]
                (events/publish-event! :event/update-transform
                                       {:object updated
@@ -507,7 +496,7 @@
                   (into #{} (map #(dissoc % :id)
                                  (t2/select :model/Dependency :from_entity_id segment-id :from_entity_type :segment))))))
          (testing "updating segment definition recalculates dependencies"
-           (t2/update! :model/Segment segment-id {:definition {:filter [:= [:field category-field-id nil] "Widget"]}})
+           (t2/update! :model/Segment :id segment-id {:definition {:filter [:= [:field category-field-id nil] "Widget"]}})
            (let [updated-segment (t2/select-one :model/Segment :id segment-id)]
              (events/publish-event! :event/segment-update {:object updated-segment :user-id api/*current-user-id*})
              (deps.test/synchronously-run-backfill!)
@@ -518,7 +507,7 @@
                     (into #{} (map #(dissoc % :id)
                                    (t2/select :model/Dependency :from_entity_id segment-id :from_entity_type :segment)))))))
          (testing "deleting segment removes all dependencies"
-           (t2/delete! :model/Segment segment-id)
+           (t2/delete! :model/Segment :id segment-id)
            (events/publish-event! :event/segment-delete {:object segment :user-id api/*current-user-id*})
            (is (empty? (t2/select :model/Dependency :from_entity_id segment-id :from_entity_type :segment)))))))))
 
@@ -571,8 +560,8 @@
                     (into #{} (map #(dissoc % :id)
                                    (t2/select :model/Dependency :from_entity_id measure-id :from_entity_type :measure))))))
            (testing "updating measure definition recalculates dependencies"
-             (t2/update! :model/Measure measure-id {:definition (-> (lib/query mp orders)
-                                                                    (lib/aggregate (lib/sum subtotal)))})
+             (t2/update! :model/Measure :id measure-id {:definition (-> (lib/query mp orders)
+                                                                        (lib/aggregate (lib/sum subtotal)))})
              (let [updated-measure (t2/select-one :model/Measure :id measure-id)]
                (events/publish-event! :event/measure-update {:object updated-measure :user-id api/*current-user-id*})
                (deps.test/synchronously-run-backfill!)
@@ -583,7 +572,7 @@
                       (into #{} (map #(dissoc % :id)
                                      (t2/select :model/Dependency :from_entity_id measure-id :from_entity_type :measure)))))))
            (testing "deleting measure removes all dependencies"
-             (t2/delete! :model/Measure measure-id)
+             (t2/delete! :model/Measure :id measure-id)
              (events/publish-event! :event/measure-delete {:object measure :user-id api/*current-user-id*})
              (is (empty? (t2/select :model/Dependency :from_entity_id measure-id :from_entity_type :measure))))))))))
 
@@ -667,7 +656,7 @@
             (is (contains? analyses-map id))
             (is (= expected-version (analyses-map id)))))))))
 
-(deftest ^:sequential card-update-works-with-no-analyses-test
+(deftest ^:synchronized card-update-works-with-no-analyses-test
   (run-with-dependencies-setup!
    (fn [mp]
      (testing "Card updates should mark the card stale and trigger the background job"
@@ -688,7 +677,7 @@
                                        :analyzed_entity_id child-card-id))
                "entities without analysis findings should not be marked: no fake analysis record should be created")))))))
 
-(deftest ^:sequential card-update-updates-analyses-test
+(deftest ^:synchronized card-update-updates-analyses-test
   (run-with-dependencies-setup!
    (fn [mp]
      (testing "Card updates should mark the card stale, then the job re-analyzes and propagates"
@@ -727,7 +716,7 @@
 
 ;;; ------------------------------------------------ Analysis propagation tests ------------------------------------------------
 
-(deftest ^:sequential card-update-triggers-native-cards-test
+(deftest ^:synchronized card-update-triggers-native-cards-test
   (run-with-dependencies-setup!
    (fn [mp]
      (testing "Card update marks the card and its transitive dependents stale, and the entity-check job re-analyzes them"
@@ -754,7 +743,7 @@
                                          :analyzed_entity_type :card
                                          :analyzed_entity_id child-id)))))))))
 
-(deftest ^:sequential card-update-stops-on-transforms-test
+(deftest ^:synchronized card-update-stops-on-transforms-test
   (run-with-dependencies-setup!
    (fn [mp]
      (testing "Card update marks the card and its transitive dependents (including transforms) stale up front"
@@ -791,7 +780,7 @@
              (is (false? (t2/select-one-fn :stale :model/AnalysisFinding
                                            :analyzed_entity_type :card :analyzed_entity_id child-card-id))))))))))
 
-(deftest ^:sequential transform-update-works-with-no-analyses-test
+(deftest ^:synchronized transform-update-works-with-no-analyses-test
   (run-with-dependencies-setup!
    (fn [mp]
      (testing "Transform update does not error when no analyses exist yet"
@@ -805,7 +794,7 @@
            ;; Should not throw even when no analysis findings exist
            (is (some? (events/publish-event! :event/update-transform {:object transform :user-id api/*current-user-id*})))))))))
 
-(deftest ^:sequential transform-update-updates-analyses-test
+(deftest ^:synchronized transform-update-updates-analyses-test
   (run-with-dependencies-setup!
    (fn [mp]
      (testing "Transform update marks entity stale, entity-check job re-analyzes it"
@@ -830,7 +819,7 @@
                                            :analyzed_entity_type :transform
                                            :analyzed_entity_id transform-id))))))))))
 
-(deftest ^:sequential transform-update-triggers-native-transforms-test
+(deftest ^:synchronized transform-update-triggers-native-transforms-test
   (run-with-dependencies-setup!
    (fn [mp]
      (testing "Native transform updates do not error"
@@ -843,7 +832,7 @@
          ;; Should not throw even for native transforms
          (is (some? (events/publish-event! :event/update-transform {:object transform :user-id api/*current-user-id*}))))))))
 
-(deftest ^:sequential transform-run-works-with-no-analyses-test
+(deftest ^:synchronized transform-run-works-with-no-analyses-test
   (run-with-dependencies-setup!
    (fn [mp]
      (testing "Transform run completes without error when no analyses exist"
@@ -861,7 +850,7 @@
                                                        :transform-id transform-id}
                                               :user-id api/*current-user-id*})))))))))
 
-(deftest ^:sequential transform-run-marks-dependents-stale-test
+(deftest ^:synchronized transform-run-marks-dependents-stale-test
   (run-with-dependencies-setup!
    (fn [mp]
      (testing "Transform run marks immediate dependents stale"
@@ -893,7 +882,7 @@
              (is (false? (t2/select-one-fn :stale :model/AnalysisFinding
                                            :analyzed_entity_type :transform :analyzed_entity_id transform-id))))))))))
 
-(deftest ^:sequential segment-update-works-with-no-analyses-test
+(deftest ^:synchronized segment-update-works-with-no-analyses-test
   (run-with-dependencies-setup!
    (fn [_]
      (testing "Segment update does not error when no analyses exist yet"
@@ -904,7 +893,7 @@
            ;; Should not throw even when no analysis findings exist
            (is (some? (events/publish-event! :event/segment-update {:object segment :user-id api/*current-user-id*})))))))))
 
-(deftest ^:sequential segment-update-updates-analyses-test
+(deftest ^:synchronized segment-update-updates-analyses-test
   (run-with-dependencies-setup!
    (fn [mp]
      (testing "Segment update marks entity stale, entity-check job re-analyzes and propagates"
@@ -931,7 +920,7 @@
              (is (false? (t2/select-one-fn :stale :model/AnalysisFinding
                                            :analyzed_entity_type :card :analyzed_entity_id card-id))))))))))
 
-(deftest ^:sequential table-metadata-update-triggers-dependent-analysis-test
+(deftest ^:synchronized table-metadata-update-triggers-dependent-analysis-test
   (run-with-dependencies-setup!
    (fn [mp]
      (testing "Table metadata update marks immediate dependents stale"
@@ -955,7 +944,7 @@
                (is (false? (t2/select-one-fn :stale :model/AnalysisFinding
                                              :analyzed_entity_type :card :analyzed_entity_id other-card-id)))))))))))
 
-(deftest ^:sequential table-metadata-update-works-with-no-analyses-test
+(deftest ^:synchronized table-metadata-update-works-with-no-analyses-test
   (run-with-dependencies-setup!
    (fn [mp]
      (testing "Table metadata update does not error when no findings exist yet"
@@ -968,7 +957,7 @@
              (events/publish-event! :event/table-update {:object table :user-id api/*current-user-id*})
              (assert-has-analyses {:card {card-id nil}}))))))))
 
-(deftest ^:sequential field-metadata-update-triggers-dependent-analysis-test
+(deftest ^:synchronized field-metadata-update-triggers-dependent-analysis-test
   (run-with-dependencies-setup!
    (fn [mp]
      (testing "Field metadata update marks dependents of the field's table stale"
@@ -992,7 +981,7 @@
                (is (false? (t2/select-one-fn :stale :model/AnalysisFinding
                                              :analyzed_entity_type :card :analyzed_entity_id other-card-id)))))))))))
 
-(deftest ^:sequential field-metadata-update-works-with-no-analyses-test
+(deftest ^:synchronized field-metadata-update-works-with-no-analyses-test
   (run-with-dependencies-setup!
    (fn [mp]
      (testing "Field metadata update does not error when no findings exist yet"

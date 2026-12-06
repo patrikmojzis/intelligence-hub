@@ -428,7 +428,10 @@ describe("database page > side panel", () => {
     cy.visit("/admin/databases/create");
   });
 
-  it("should show side panel with help content when 'Help is here' is clicked", () => {
+  it("should show side panel with help content and update it when the engine is changed", () => {
+    cy.log(
+      "should show side panel with help content when 'Help is here' is clicked",
+    );
     cy.findByRole("button", { name: /Help is here/ }).click();
     cy.findByTestId("database-help-side-panel").within(() => {
       cy.findByText("Add PostgreSQL").should("be.visible");
@@ -440,9 +443,10 @@ describe("database page > side panel", () => {
         "be.visible",
       );
     });
-  });
+    cy.findByRole("button", { name: /Close panel/ }).click();
+    cy.findByTestId("database-help-side-panel").should("not.exist");
 
-  it("should update the side panel content when the engine is changed", () => {
+    cy.log("should update the side panel content when the engine is changed");
     const enginesMap = [
       { name: "Amazon Athena", file: "athena" },
       { name: "BigQuery", file: "bigquery" },
@@ -674,11 +678,13 @@ describe("scenarios > admin > databases > sample database", () => {
     H.createSegment({
       name: "Small orders",
       description: "All orders with a total under $100.",
-      table_id: ORDERS_ID,
       definition: {
-        "source-table": ORDERS_ID,
-        aggregation: [["count"]],
-        filter: ["<", ["field", ORDERS.TOTAL, null], 100],
+        database: SAMPLE_DB_ID,
+        type: "query",
+        query: {
+          "source-table": ORDERS_ID,
+          filter: ["<", ["field", ORDERS.TOTAL, null], 100],
+        },
       },
     });
 
@@ -731,7 +737,7 @@ describe("scenarios > admin > databases > sample database", () => {
     });
 
     H.modal().within(() => {
-      cy.button("Delete this DB connection")
+      cy.button("Delete this content and the DB connection")
         .as("deleteButton")
         .should("be.disabled");
       cy.findByLabelText(/Delete [0-9]* saved questions?/)
@@ -751,7 +757,7 @@ describe("scenarios > admin > databases > sample database", () => {
         .click()
         .should("be.checked");
       cy.findByText(
-        "This will delete every saved question, model, metric, and segment you’ve made that uses this data, and can’t be undone. Transforms that use this database won’t be deleted, but they will stop working.",
+        "This will delete every saved question, model, metric, segment, and transform you’ve made that uses this data, and can’t be undone!",
       );
 
       cy.get("@deleteButton").should("be.disabled");
@@ -807,7 +813,7 @@ describe("scenarios > admin > databases > sample database", () => {
       cy.findByTestId("database-name-confirmation-input").type(
         "Sample Database",
       );
-      cy.findByText("Delete this DB connection").click();
+      cy.findByText("Delete this content and the DB connection").click();
       cy.wait("@deleteDatabase");
     });
 

@@ -1,12 +1,20 @@
 import userEvent from "@testing-library/user-event";
 import fetchMock from "fetch-mock";
-import type { Location } from "history";
 
-import { setupRecentViewsAndSelectionsEndpoints } from "__support__/server-mocks";
-import { renderWithProviders, screen, within } from "__support__/ui";
-import { createMockSettingsState } from "metabase/redux/store/mocks";
-import type { Advisory } from "metabase-types/api";
-import { createMockVersion } from "metabase-types/api/mocks";
+import {
+  setupRecentViewsAndSelectionsEndpoints,
+  setupSettingEndpoint,
+} from "__support__/server-mocks";
+import { createMockSettingsState } from "__support__/state";
+import { renderWithProviders, screen, waitFor, within } from "__support__/ui";
+import { getEolReachedMessage } from "metabase/admin/settings/components/widgets/VersionUpdateNotice/utils";
+import { Route } from "metabase/router";
+import type { Advisory, VersionInfo } from "metabase-types/api";
+import {
+  createMockMajorVersionSupport,
+  createMockVersion,
+  createMockVersionInfo,
+} from "metabase-types/api/mocks";
 import { createAdvisory } from "metabase-types/api/mocks/security-center";
 
 import * as notificationHook from "../../hooks/use-notification-config";
@@ -16,33 +24,49 @@ import { SecurityCenterPage } from "./SecurityCenterPage";
 
 jest.mock("metabase/admin/components/AdminLayout/AdminSettingsLayout", () => ({
   AdminSettingsLayout: ({ children }: { children: React.ReactNode }) => (
-    <div>{children}</div>
+    <div data-testid="admin-settings-layout">{children}</div>
   ),
 }));
 
 const mockAcknowledge = jest.fn();
 const mockAcknowledgeAll = jest.fn();
 
+const PAST_EOL = "2000-06-01";
+
 function setup(
   advisories: Advisory[] = [],
   {
     lastCheckedAt = null,
-    location,
+    lastSyncAttemptedAt = null,
+    lastSyncError = null,
+    initialRoute = "/",
+    isError = false,
+    versionInfo,
   }: {
     lastCheckedAt?: string | null;
-    location?: Location<{ open?: string }>;
+    lastSyncAttemptedAt?: string | null;
+    lastSyncError?: string | null;
+    initialRoute?: string;
+    isError?: boolean;
+    versionInfo?: VersionInfo;
   } = {},
 ) {
   jest.spyOn(advisoriesHook, "useSecurityAdvisories").mockReturnValue({
     data: advisories,
     lastCheckedAt,
+    lastSyncAttemptedAt,
+    lastSyncError,
     isLoading: false,
-    isError: false,
+    isError,
     acknowledgeAdvisory: mockAcknowledge,
     acknowledgeAdvisories: mockAcknowledgeAll,
   });
 
   setupRecentViewsAndSelectionsEndpoints([], ["selections"]);
+  setupSettingEndpoint({
+    settingKey: "version-info",
+    settingValue: versionInfo ?? createMockVersionInfo(),
+  });
   jest.spyOn(notificationHook, "useNotificationConfigState").mockReturnValue({
     config: {
       email: {
@@ -64,7 +88,10 @@ function setup(
     resetConfig: jest.fn(),
   });
 
-  renderWithProviders(<SecurityCenterPage location={location} />, {
+  renderWithProviders(<Route path="*" element={<SecurityCenterPage />} />, {
+    withRouter: true,
+    withUndos: true,
+    initialRoute,
     storeInitialState: {
       settings: createMockSettingsState({
         version: createMockVersion({ tag: "v0.59.3" }),
@@ -73,8 +100,25 @@ function setup(
   });
 }
 
+type SyncResult = Pick<
+  ReturnType<typeof advisoriesHook.useSecurityAdvisories>,
+  "lastCheckedAt" | "lastSyncAttemptedAt" | "lastSyncError"
+>;
+
+const mockSyncFinished = (syncResult: SyncResult) => {
+  jest.spyOn(advisoriesHook, "useSecurityAdvisories").mockReturnValue({
+    data: [],
+    ...syncResult,
+    isLoading: false,
+    isError: false,
+    acknowledgeAdvisory: mockAcknowledge,
+    acknowledgeAdvisories: mockAcknowledgeAll,
+  });
+};
+
 describe("SecurityCenterPage", () => {
   afterEach(() => {
+    jest.useRealTimers();
     jest.restoreAllMocks();
     mockAcknowledge.mockClear();
     mockAcknowledgeAll.mockClear();
@@ -85,6 +129,15 @@ describe("SecurityCenterPage", () => {
 
     expect(screen.getByText("Security Center")).toBeInTheDocument();
     expect(screen.getByTestId("current-version")).toHaveTextContent("v0.59.3");
+  });
+
+  it("renders the error state within the admin settings layout (GDGT-2748)", async () => {
+    setup([], { isError: true });
+
+    expect(
+      screen.getByText("Something went wrong loading security advisories."),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("admin-settings-layout")).toBeInTheDocument();
   });
 
   it("renders the empty state when there are no advisories", async () => {
@@ -158,6 +211,67 @@ describe("SecurityCenterPage", () => {
       "https://example.com/advisory/1",
     );
     expect(advisoryLink).toHaveAttribute("target", "_blank");
+  });
+
+  it("renders a single download button for the fix matching the instance's major version", async () => {
+    const advisories = [
+      createAdvisory({
+        advisory_id: "1",
+        match_status: "active",
+        affected_versions: [
+          { min: "0.58.0", fixed: "0.58.11" },
+          { min: "0.59.0", fixed: "0.59.11" },
+        ],
+        download_jar_urls: [
+          { version: "0.58.11", url: "https://downloads.example.com/58.jar" },
+          { version: "0.59.11", url: "https://downloads.example.com/59.jar" },
+        ],
+      }),
+    ];
+
+    setup(advisories);
+
+    expect(screen.queryByText("Download v0.58.11")).not.toBeInTheDocument();
+    const downloadButton = screen.getByRole("link", {
+      name: /Download v0.59.11/,
+    });
+    expect(downloadButton).toHaveAttribute(
+      "href",
+      "https://downloads.example.com/59.jar",
+    );
+    expect(downloadButton).toHaveAttribute("target", "_blank");
+  });
+
+  it("does not render a download button when there is no matching download url", async () => {
+    const advisories = [
+      createAdvisory({
+        advisory_id: "1",
+        match_status: "active",
+        affected_versions: [{ min: "0.59.0", fixed: "0.59.11" }],
+        download_jar_urls: [],
+      }),
+    ];
+
+    setup(advisories);
+
+    expect(screen.queryByText("Download v0.59.11")).not.toBeInTheDocument();
+  });
+
+  it("does not render a download button when the instance is not affected", async () => {
+    const advisories = [
+      createAdvisory({
+        advisory_id: "1",
+        match_status: "not_affected",
+        affected_versions: [{ min: "0.59.0", fixed: "0.59.11" }],
+        download_jar_urls: [
+          { version: "0.59.11", url: "https://downloads.example.com/59.jar" },
+        ],
+      }),
+    ];
+
+    setup(advisories);
+
+    expect(screen.queryByText("Download v0.59.11")).not.toBeInTheDocument();
   });
 
   it("calls acknowledgeAdvisory when dismiss button is clicked", async () => {
@@ -354,13 +468,42 @@ describe("SecurityCenterPage", () => {
     });
   });
 
+  describe("eol notice", () => {
+    const pastEolVersionInfo = createMockVersionInfo({
+      major_version_support: [
+        createMockMajorVersionSupport({ major: 59, eol: PAST_EOL }),
+      ],
+    });
+
+    it("shows the eol notice when the version is past eol and there is no upgrade target", async () => {
+      setup([], { versionInfo: pastEolVersionInfo });
+
+      const banner = await screen.findByTestId("upgrade-banner");
+      expect(banner).toHaveTextContent(getEolReachedMessage());
+    });
+
+    it("does not show the eol notice when an upgrade target is available", () => {
+      setup(
+        [
+          createAdvisory({
+            advisory_id: "1",
+            match_status: "active",
+            affected_versions: [{ min: "0.58.0", fixed: "0.59.4" }],
+          }),
+        ],
+        { versionInfo: pastEolVersionInfo },
+      );
+
+      expect(screen.getByTestId("upgrade-banner")).toBeInTheDocument();
+      expect(
+        screen.queryByText(getEolReachedMessage()),
+      ).not.toBeInTheDocument();
+    });
+  });
+
   describe("notification settings modal", () => {
     it("opens the modal when the 'open=notifications' query param is set", async () => {
-      setup([], {
-        location: {
-          query: { open: "notifications" },
-        } as Location<{ open?: string }>,
-      });
+      setup([], { initialRoute: "/?open=notifications" });
 
       expect(
         await screen.findByRole("dialog", { name: "Notification settings" }),
@@ -373,6 +516,41 @@ describe("SecurityCenterPage", () => {
       expect(
         screen.queryByRole("dialog", { name: "Notification settings" }),
       ).not.toBeInTheDocument();
+    });
+  });
+
+  describe("last sync status", () => {
+    it("shows 'Never' when advisories have never been fetched", () => {
+      setup();
+
+      expect(screen.getByTestId("last-checked-at")).toHaveTextContent(
+        "Last successful check: Never",
+      );
+    });
+
+    it("shows the time of the last successful check", () => {
+      setup([], { lastCheckedAt: "2026-11-10T12:00:00Z" });
+
+      expect(screen.getByTestId("last-checked-at")).toHaveTextContent(
+        /Last successful check: .*2026/,
+      );
+    });
+
+    it("warns when the last check failed", () => {
+      setup([], {
+        lastCheckedAt: "2026-11-10T12:00:00Z",
+        lastSyncError: "Advisory fetch failed with status 502",
+      });
+
+      expect(screen.getByTestId("last-sync-error")).toHaveTextContent(
+        "The last check for security advisories failed. Advisories may be out of date.",
+      );
+    });
+
+    it("does not warn when the last check succeeded", () => {
+      setup([], { lastCheckedAt: "2026-11-10T12:00:00Z" });
+
+      expect(screen.queryByTestId("last-sync-error")).not.toBeInTheDocument();
     });
   });
 
@@ -398,6 +576,80 @@ describe("SecurityCenterPage", () => {
 
       // After sync, the hook should be called with polling enabled
       expect(spy).toHaveBeenCalledWith(true);
+    });
+
+    it("reports a failed check instead of 'up to date' when the sync fails", async () => {
+      fetchMock.post("path:/api/ee/security-center/sync", 200);
+      setup([], {
+        lastCheckedAt: "2026-11-10T12:00:00Z",
+        lastSyncAttemptedAt: "2026-11-10T12:00:00Z",
+      });
+      mockSyncFinished({
+        lastCheckedAt: "2026-11-10T12:00:00Z",
+        lastSyncAttemptedAt: "2026-11-11T12:00:00Z",
+        lastSyncError: "Advisory fetch failed with status 502",
+      });
+
+      await userEvent.click(screen.getByTestId("sync-advisories"));
+
+      expect(
+        await screen.findByText(
+          "Couldn't check for security advisories. Advisories may be out of date.",
+        ),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByText("Security advisories are up to date"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByText("Checking for security advisories…"),
+      ).not.toBeInTheDocument();
+    });
+
+    it("reports 'up to date' and clears the error when a sync succeeds after a failed one", async () => {
+      fetchMock.post("path:/api/ee/security-center/sync", 200);
+      setup([], {
+        lastCheckedAt: "2026-11-10T12:00:00Z",
+        lastSyncAttemptedAt: "2026-11-10T12:00:00Z",
+        lastSyncError: "Advisory fetch failed with status 502",
+      });
+      expect(screen.getByTestId("last-sync-error")).toBeInTheDocument();
+
+      mockSyncFinished({
+        lastCheckedAt: "2026-11-11T12:00:00Z",
+        lastSyncAttemptedAt: "2026-11-11T12:00:00Z",
+        lastSyncError: null,
+      });
+
+      await userEvent.click(screen.getByTestId("sync-advisories"));
+
+      expect(
+        await screen.findByText("Security advisories are up to date"),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByText("Checking for security advisories…"),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByTestId("last-sync-error")).not.toBeInTheDocument();
+    });
+
+    it("stops polling and warns when the sync takes too long", async () => {
+      jest.useFakeTimers({ advanceTimers: true });
+      fetchMock.post("path:/api/ee/security-center/sync", 200);
+      const spy = jest.spyOn(advisoriesHook, "useSecurityAdvisories");
+      setup();
+
+      await userEvent
+        .setup({ advanceTimers: jest.advanceTimersByTime })
+        .click(screen.getByTestId("sync-advisories"));
+      await waitFor(() => expect(spy).toHaveBeenLastCalledWith(true));
+
+      expect(
+        await screen.findByText(
+          "Security advisory check is taking longer than expected. Results will appear when ready.",
+          {},
+          { timeout: 61_000, interval: 1000 },
+        ),
+      ).toBeInTheDocument();
+      expect(spy).toHaveBeenLastCalledWith(false);
     });
   });
 });

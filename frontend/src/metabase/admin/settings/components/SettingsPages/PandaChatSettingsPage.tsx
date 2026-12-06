@@ -2,10 +2,6 @@ import { useEffect, useMemo, useState } from "react";
 import { t } from "ttag";
 
 import {
-  SettingsPageWrapper,
-  SettingsSection,
-} from "metabase/admin/components/SettingsSection";
-import {
   fetchPandaChatTestSession,
   useGetPandaChatConfigQuery,
   useUpdatePandaChatConfigMutation,
@@ -13,9 +9,14 @@ import {
 import { getErrorMessage } from "metabase/api/utils";
 import {
   PANDA_CHAT_CONFIG_CHANGED,
+  destroyActivePandaChatWidget,
   testPandaChatConnection,
 } from "metabase/common/components/PandaChatWidget/widget-manager";
 import { useToast } from "metabase/common/hooks";
+import {
+  SettingsPageWrapper,
+  SettingsSection,
+} from "metabase/settings-components";
 import {
   Alert,
   Button,
@@ -79,6 +80,7 @@ export function PandaChatSettingsPage() {
 
   const handleSave = async () => {
     try {
+      // This admin document can test a complete configuration before activation.
       const previousComplete =
         config.encryptionAvailable &&
         config.secretConfigured &&
@@ -95,7 +97,9 @@ export function PandaChatSettingsPage() {
         saved.secretConfigured &&
         saved.publicKey.trim() !== "";
       const cspChanged =
-        nextComplete && (!previousComplete || saved.baseUrl !== config.baseUrl);
+        requiresCspReload ||
+        nextComplete !== previousComplete ||
+        (nextComplete && saved.baseUrl !== config.baseUrl);
 
       setValues({
         enabled: saved.enabled,
@@ -106,16 +110,18 @@ export function PandaChatSettingsPage() {
       setRequiresCspReload(cspChanged);
       sendToast({
         message: t`Panda Chat settings saved`,
-        toastColor: "success",
+        toastColor: "feedback-positive",
       });
 
-      if (!cspChanged) {
+      if (cspChanged) {
+        destroyActivePandaChatWidget();
+      } else {
         window.dispatchEvent(new Event(PANDA_CHAT_CONFIG_CHANGED));
       }
     } catch (error) {
       sendToast({
         message: getErrorMessage(error, t`Could not save Panda Chat settings`),
-        toastColor: "error",
+        toastColor: "feedback-negative",
         icon: "warning",
       });
     }
@@ -128,12 +134,12 @@ export function PandaChatSettingsPage() {
       await testPandaChatConnection(session);
       sendToast({
         message: t`Panda Chat authenticated successfully`,
-        toastColor: "success",
+        toastColor: "feedback-positive",
       });
     } catch (error) {
       sendToast({
         message: getErrorMessage(error, t`Panda Chat connection failed`),
-        toastColor: "error",
+        toastColor: "feedback-negative",
         icon: "warning",
       });
     } finally {
@@ -162,7 +168,7 @@ export function PandaChatSettingsPage() {
       {requiresCspReload && (
         <Alert color="warning" title={t`Reload required`}>
           <Group justify="space-between" align="center">
-            <Text>{t`Reload this page to apply the exact widget origin to the browser security policy before testing.`}</Text>
+            <Text>{t`Reload this page to apply the updated browser security policy.`}</Text>
             <Button
               onClick={() => window.location.reload()}
             >{t`Reload`}</Button>
@@ -183,7 +189,7 @@ export function PandaChatSettingsPage() {
           />
           <TextInput
             label={t`Service URL`}
-            description={t`An exact HTTPS origin. Paths and wildcards are rejected.`}
+            description={t`Only https://chat.salespanda.app is allowed.`}
             value={values.baseUrl}
             onChange={(event) => setValue("baseUrl", event.currentTarget.value)}
           />

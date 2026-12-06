@@ -7,15 +7,16 @@
    [clojurewerkz.quartzite.schedule.cron :as cron]
    [clojurewerkz.quartzite.triggers :as triggers]
    [java-time.api :as t]
+   [metabase-enterprise.security-center.db :as security-center.db]
    [metabase-enterprise.security-center.fetch :as fetch]
    [metabase-enterprise.security-center.matching :as matching]
    [metabase-enterprise.security-center.metrics :as metrics]
    [metabase-enterprise.security-center.notification :as notification]
    [metabase-enterprise.security-center.settings :as settings]
    [metabase.premium-features.core :as premium-features]
+   [metabase.settings.core :as setting]
    [metabase.task.core :as task]
-   [metabase.util.log :as log]
-   [toucan2.core :as t2])
+   [metabase.util.log :as log])
   (:import
    (org.quartz DisallowConcurrentExecution)))
 
@@ -39,9 +40,7 @@
 (defn- unacknowledged-active-advisories
   "Return all unacknowledged advisories with match_status in (:active :error)."
   []
-  (t2/select :model/SecurityAdvisory
-             :acknowledged_at nil
-             :match_status [:in ["active" "error"]]))
+  (security-center.db/unacknowledged-advisories-with-statuses ["active" "error"]))
 
 (defn send-repeat-notifications!
   "Check all unacknowledged active/error advisories and send repeat notifications
@@ -52,29 +51,37 @@
     (try
       (notification/notify-advisory! advisory)
       (catch Exception e
-        (log/warnf e "Failed to send repeat notification for advisory %s"
-                   (:advisory_id advisory))))))
+        (log/warnf "Failed to send repeat notification for advisory %s: %s"
+                   (:advisory_id advisory) (ex-message e))))))
 
 ;;; ----------------------------------------- Sync + evaluate + notify -----------------------------------------------
 
 (defn sync-and-evaluate!
-  "Fetch advisories, re-evaluate all, and send repeat notifications."
+  "Fetch advisories, re-evaluate all, and send repeat notifications. Records the outcome of the run in
+   `security-center-last-sync-attempted-at` and `security-center-last-sync-error`, and moves
+   `security-center-last-synced-at` only when the fetch succeeds."
   []
   (when (premium-features/security-center-enabled?)
     (log/info "Syncing security advisories")
-    (try
-      (fetch/sync-advisories!)
-      (settings/security-center-last-synced-at! (t/offset-date-time))
-      (catch Exception e
-        (log/warn e "Error fetching advisories from HM")))
-    (try
-      (matching/evaluate-all-advisories!)
-      (catch Exception e
-        (log/warn e "Error re-evaluating advisories")))
-    (try
-      (send-repeat-notifications!)
-      (catch Exception e
-        (log/warn e "Error sending repeat notifications")))
+    (let [attempted-at (t/offset-date-time)
+          sync-error   (try
+                         (fetch/sync-advisories!)
+                         nil
+                         (catch Exception e
+                           (log/error e "Error syncing advisories from HM")
+                           (or (ex-message e) (str e))))]
+      (try
+        (matching/evaluate-all-advisories!)
+        (catch Exception e
+          (log/warnf "Error re-evaluating advisories: %s" (ex-message e))))
+      (try
+        (send-repeat-notifications!)
+        (catch Exception e
+          (log/warnf "Error sending repeat notifications: %s" (ex-message e))))
+      (setting/set-many!
+       (cond-> {:security-center-last-sync-attempted-at attempted-at
+                :security-center-last-sync-error        sync-error}
+         (nil? sync-error) (assoc :security-center-last-synced-at attempted-at))))
     (metrics/refresh-metrics!)))
 
 (task/defjob ^{:doc "Periodically fetch and re-evaluate security advisories."

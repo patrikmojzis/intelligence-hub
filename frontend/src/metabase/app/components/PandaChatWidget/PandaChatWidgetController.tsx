@@ -10,8 +10,8 @@ import {
   destroyActivePandaChatWidget,
   refreshPandaChatWidget,
 } from "metabase/common/components/PandaChatWidget/widget-manager";
+import { getUser } from "metabase/current-user";
 import { useSelector } from "metabase/redux";
-import { getUser } from "metabase/selectors/user";
 
 const REFRESH_AFTER_MS = 4 * 60 * 1000;
 

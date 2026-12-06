@@ -31,6 +31,7 @@
    [clojure.walk :as walk]
    [metabase.agent-lib.representations.resolve :as repr.resolve]
    [metabase.lib.core :as lib]
+   [metabase.lib.expression :as lib.expression]
    [metabase.lib.metadata.protocols :as lib.metadata.protocols]
    [metabase.lib.schema.mbql-clause :as mbql-clause]
    [metabase.models.serialization.resolve :as resolve]
@@ -38,7 +39,8 @@
    [metabase.util :as u]
    [metabase.util.i18n :refer [tru]]
    [metabase.util.log :as log]
-   [metabase.util.malli.registry :as mr]))
+   [metabase.util.malli.registry :as mr]
+   [metabase.util.match :as match]))
 
 (set! *warn-on-reflection* true)
 
@@ -59,64 +61,18 @@
        (every? #(or (string? %) (nil? %)) v)))
 
 (defn- clause-like?
-  "Heuristic: a real clause vector (not a map entry, not an FK path) whose head is a non-blank
-  operator string. We skip:
-
-    * `map-entry?` values (postwalk descends into map entries; their shape is [k v] and our
-      heuristic would otherwise misidentify them as bare clauses);
-    * FK-paths of length >= 3 consisting entirely of strings and `nil`s (see
-      [[looks-like-fk-path?]])."
+  "Heuristic: a real clause vector (not an FK path) whose head is a non-blank operator string."
   [v]
-  (and (vector? v)
-       (not (map-entry? v))
-       (pos? (count v))
-       (non-blank-string? (first v))
+  (and (match/matches? v [(_ :guard non-blank-string?) & _])
        (not (looks-like-fk-path? v))))
 
-(defn- needs-options-map?
-  "True if `v` is a clause-like vector whose position 2 is either missing or `nil`.
-
-  IMPORTANT: we do NOT treat a non-nil non-map at position 2 as \"missing options\". That would be
-  ambiguous -- position 2 might be a nested clause (`[\"=\", [\"field\", ...], 10]` where the LLM
-  forgot the options on `=`), and replacing that nested clause with `{}` would silently drop
-  data. Instead we only repair the two unambiguous cases:
-
-    * clause too short (no position 2 at all): `[\"count\"]` -> `[\"count\" {}]`;
-    * explicit nil at position 2: `[\"count\", nil]` -> `[\"count\" {}]`.
-
-  For a clause like `[\"=\", [\"field\", ...], 10]` where the options slot holds another clause,
-  we **insert** `{}` before the existing element (see [[insert-options-map]])."
-  [v]
-  (and (clause-like? v)
-       (or (< (count v) 2)
-           (nil? (nth v 1))
-           ;; position 2 is present but not a map -- means the LLM skipped the options slot
-           ;; entirely and the arg at position 1 is actually a term (nested clause or FK-path
-           ;; vector or a scalar). In that case we need to insert, not replace.
-           (not (map? (nth v 1))))))
-
-(defn- insert-options-map
-  "Given a clause-like vector missing its options map at position 2, produce a vector with `{}`
-  there. Three cases:
-
-    * `[op]` -> `[op {}]`
-    * `[op nil …args]` -> `[op {} …args]`  (replace the nil placeholder)
-    * `[op <non-nil-non-map> …args]` -> `[op {} <non-nil-non-map> …args]`  (insert, don't replace)"
-  [v]
-  (cond
-    (< (count v) 2)           (conj v {})
-    (nil? (nth v 1))          (assoc v 1 {})
-    (not (map? (nth v 1)))    (into [(first v) {}] (subvec v 1))
-    :else                     v))
-
 (defn- ensure-clause-options*
+  "Fix a clause-like vector missing options map at position 2 in nested clause-like vectors."
   [form]
-  (walk/postwalk
-   (fn [node]
-     (if (and (vector? node) (not (map-entry? node)) (needs-options-map? node))
-       (insert-options-map node)
-       node))
-   form))
+  (match/replace form
+    (:and [op] (_ :guard clause-like?)) [op {}]
+    (:and [op nil & _] (_ :guard clause-like?)) (&recur (assoc &match 1 {}))
+    (:and [op (non-map :guard (not (map? non-map))) & args] (_ :guard clause-like?)) (&recur (into [op {} non-map] args))))
 
 ;;; ============================================================
 ;;; Pass 1.7 -- unwrap nested `[field opts [field inner-opts target]]` clauses.
@@ -136,35 +92,11 @@
 ;;; we collapse.
 ;;; ============================================================
 
-(defn- field-clause-shape?
-  "True if `v` looks like a `field` clause: `[\"field\" <opts-map> <target>]`."
-  [v]
-  (and (vector? v)
-       (= 3 (count v))
-       (= "field" (nth v 0))
-       (map? (nth v 1))))
-
-(defn- collapse-nested-field
-  "If `node` is a `field` clause whose target slot is itself a `field` clause, collapse
-  them into one clause with merged options (outer options win), recursively. Returns the
-  collapsed clause (or the original `node` if no collapse applies)."
-  [node]
-  (loop [outer-opts (nth node 1)
-         inner      (nth node 2)]
-    (if (field-clause-shape? inner)
-      (recur (merge (nth inner 1) outer-opts)
-             (nth inner 2))
-      ["field" outer-opts inner])))
-
 (defn- unwrap-nested-field-clauses*
   [form]
-  (walk/postwalk
-   (fn [node]
-     (if (and (field-clause-shape? node)
-              (field-clause-shape? (nth node 2)))
-       (collapse-nested-field node)
-       node))
-   form))
+  (match/replace form
+    ["field" (outer :guard map?) ["field" (inner :guard map?) target]]
+    (&recur ["field" (into inner outer) target])))
 
 ;;; ============================================================
 ;;; Pass 1.75 -- strip stray double-quotes from portable-FK field references.
@@ -197,21 +129,15 @@
     s))
 
 (defn- dequote-field-target
-  "Dequote each string segment of a `field` clause's portable-FK vector target. Non-vector
-  targets (cross-stage column-name strings) are returned unchanged."
+  "Dequote each string segment of a `field` clause's portable-FK vector target."
   [target]
-  (if (vector? target)
-    (mapv #(if (string? %) (dequote-identifier %) %) target)
-    target))
+  (mapv #(if (string? %) (dequote-identifier %) %) target))
 
 (defn- dequote-field-targets*
   [form]
-  (walk/postwalk
-   (fn [node]
-     (if (field-clause-shape? node)
-       (assoc node 2 (dequote-field-target (nth node 2)))
-       node))
-   form))
+  (match/replace form
+    ["field" (opts :guard map?) (target :guard vector?)]
+    ["field" opts (&recur (dequote-field-target target))]))
 
 ;;; ============================================================
 ;;; Pass 1.81 -- canonicalise common operator-name aliases.
@@ -271,27 +197,15 @@
    "temporal-diff"  "datetime-diff"
    "is-not-null"    "not-null"})
 
-(defn- operator-alias-clause?
-  "True when `node` is a clause whose head (case-insensitive) matches a known alias and
-  is not already canonical. Requires options-map at slot 1 - bare-clause case is handled
-  by Pass 1, which runs first."
-  [node]
-  (and (vector? node)
-       (>= (count node) 2)
-       (string? (nth node 0))
-       (map? (nth node 1))
-       (let [lower (u/lower-case-en (nth node 0))]
-         (and (contains? operator-name-aliases lower)
-              (not= (nth node 0) (get operator-name-aliases lower))))))
-
 (defn- rewrite-operator-name-aliases*
   [form]
-  (walk/postwalk
-   (fn [node]
-     (if (operator-alias-clause? node)
-       (assoc node 0 (get operator-name-aliases (u/lower-case-en (nth node 0))))
-       node))
-   form))
+  (match/replace form
+    [(op :guard (and (string? op)
+                     (let [lower (u/lower-case-en op)]
+                       (and (contains? operator-name-aliases lower)
+                            (not= op (operator-name-aliases lower))))))
+     (_ :guard map?) & _]
+    (&recur (assoc &match 0 (operator-name-aliases (u/lower-case-en op))))))
 
 ;;; ============================================================
 ;;; Pass 1.8 -- canonicalise temporal-bucket extraction aliases.
@@ -316,25 +230,11 @@
    "month-of-year"   "get-month"
    "quarter-of-year" "get-quarter"})
 
-(defn- temporal-bucket-alias-clause?
-  "True when `node` is a clause whose head is a known temporal-bucket-extraction alias.
-  Requires an options map in slot 1 - the bare-clause case (no options) is handled by
-  Pass 1, which runs first."
-  [node]
-  (and (vector? node)
-       (>= (count node) 2)
-       (string? (nth node 0))
-       (map? (nth node 1))
-       (contains? temporal-bucket-extraction-aliases (nth node 0))))
-
 (defn- rewrite-temporal-bucket-aliases*
   [form]
-  (walk/postwalk
-   (fn [node]
-     (if (temporal-bucket-alias-clause? node)
-       (assoc node 0 (get temporal-bucket-extraction-aliases (nth node 0)))
-       node))
-   form))
+  (match/replace form
+    [(op :guard (and (string? op) (temporal-bucket-extraction-aliases op))) (_ :guard map?) & _]
+    (&recur (assoc &match 0 (temporal-bucket-extraction-aliases (u/lower-case-en op))))))
 
 ;;; ============================================================
 ;;; Pass 1.815 -- drop unsupported `get-day-of-week` week-mode arguments.
@@ -360,26 +260,14 @@
 ;;; the clause has arity 3 and the predicate no longer fires.
 ;;; ============================================================
 
-(defn- get-day-of-week-clause-with-mode?
-  "True when `node` is `[\"get-day-of-week\" <opts-map> <field> <mode>]` (arity 4) whose mode is an
-  unsupported (non-`iso`) string. `nil`/absent mode (arity 3) and `iso` are left alone."
-  [node]
-  (and (vector? node)
-       (= 4 (count node))
-       (= "get-day-of-week" (nth node 0))
-       (map? (nth node 1))
-       (let [mode (nth node 3)]
-         (and (string? mode)
-              (not= "iso" (u/lower-case-en (str/trim mode)))))))
-
 (defn- drop-unsupported-day-of-week-mode*
   [form]
-  (walk/postwalk
-   (fn [node]
-     (if (get-day-of-week-clause-with-mode? node)
-       (subvec node 0 3)
-       node))
-   form))
+  (match/replace form
+    ["get-day-of-week"
+     (_ :guard map?)
+     _
+     (mode :guard  (and (string? mode) (not= "iso" (u/lower-case-en (str/trim mode)))))]
+    (subvec &match 0 3)))
 
 ;;; ============================================================
 ;;; Pass 1.85 -- canonicalise order-by direction aliases.
@@ -411,27 +299,14 @@
   idempotency cheaply)."
   [head]
   (and (string? head)
-       (let [lower (u/lower-case-en head)]
-         (and (contains? direction-aliases lower)
-              (not= head (get direction-aliases lower))))))
-
-(defn- direction-alias-clause?
-  "True when `node` is a clause-shaped vector (head + options-map + 1 arg) whose head is
-  a direction alias to be rewritten."
-  [node]
-  (and (vector? node)
-       (= 3 (count node))
-       (map? (nth node 1))
-       (direction-clause-head? (nth node 0))))
+       (let [canonical (direction-aliases (u/lower-case-en head))]
+         (and canonical (not= head canonical)))))
 
 (defn- rewrite-direction-aliases*
   [form]
-  (walk/postwalk
-   (fn [node]
-     (if (direction-alias-clause? node)
-       (assoc node 0 (get direction-aliases (u/lower-case-en (nth node 0))))
-       node))
-   form))
+  (match/replace form
+    [(head :guard direction-clause-head?) (_ :guard map?) _]
+    (&recur (assoc &match 0 (get direction-aliases (u/lower-case-en head))))))
 
 ;;; ============================================================
 ;;; Pass 1.87 -- rewrite known misspelled `lib/type` markers to their canonical value.
@@ -447,12 +322,9 @@
 
 (defn- rewrite-lib-type-aliases*
   [form]
-  (walk/postwalk
-   (fn [node]
-     (if-let [canonical (and (map? node) (lib-type-aliases (get node "lib/type")))]
-       (assoc node "lib/type" canonical)
-       node))
-   form))
+  (match/replace form
+    {"lib/type" (canonical :guard lib-type-aliases)}
+    (&recur (assoc &match "lib/type" (lib-type-aliases canonical)))))
 
 ;;; ============================================================
 ;;; Pass 1.88 -- merge a trailing extra options-map into the position-1 options.
@@ -548,12 +420,12 @@
 
 (defn- merge-trailing-options*
   [form]
-  (walk/postwalk
-   (fn [node]
-     (if (needs-trailing-options-merge? node)
-       (merge-trailing-options node)
-       node))
-   form))
+  (match/replace form
+    (_ :guard needs-trailing-options-merge?)
+    ;; &recur: dropping the trailing element changes the count, so the guard no longer fires
+    ;; on the result -- this just resumes descent into the clause's own args, where a nested
+    ;; clause might need the same fix.
+    (&recur (merge-trailing-options &match))))
 
 ;;; ============================================================
 ;;; Pass 1.89 -- merge a trailing options-map into position-1 on N-ary string-search filters
@@ -595,12 +467,9 @@
 
 (defn- merge-string-filter-trailing-options*
   [form]
-  (walk/postwalk
-   (fn [node]
-     (if (needs-string-filter-options-merge? node)
-       (merge-trailing-options node)
-       node))
-   form))
+  (match/replace form
+    (_ :guard needs-string-filter-options-merge?)
+    (&recur (merge-trailing-options &match))))
 
 ;;; ============================================================
 ;;; Pass 1.84 -- normalise alternative `case` / `if` argument shapes.
@@ -673,77 +542,47 @@
   the central `canonical-case-args` step uniformly handles trailing-else stripping). Return
   `nil` only when the args are unrecognised."
   [args]
-  (cond
+  (match/match-one args
     ;; Already canonical or canonical-with-trailing-else: a single vector in slot 0 whose
     ;; entries are branch-pairs (or a final else-branch), with optional explicit default in
     ;; slot 1.
-    (and (or (= 1 (count args)) (= 2 (count args)))
-         (vector? (nth args 0))
-         (seq (nth args 0))
-         (every? pair-or-else? (nth args 0)))
-    [(nth args 0) (when (= 2 (count args)) (nth args 1))]
+    [(pred :guard (and (vector? pred) (seq pred) (every? pair-or-else? pred))) & (extra :guard (<= (count extra) 1))]
+    (into [pred] extra)
 
     ;; Three bare non-pair args: pred, then, else
-    (and (= 3 (count args))
-         (not (branch-pair? (nth args 0))))
-    [[[(nth args 0) (nth args 1)]] (nth args 2)]
+    [(pred :guard (not (branch-pair? pred))) then else]
+    [[[pred then]] else]
 
     ;; Two bare non-pair args: pred, then (no default)
-    (and (= 2 (count args))
-         (not (branch-pair? (nth args 0))))
-    [[[(nth args 0) (nth args 1)]] nil]
+    [(pred :guard (not (branch-pair? pred))) then]
+    [[[pred then]] nil]
 
     ;; Leading branch pairs followed by an optional non-pair fallback
     ;; (covers \"branch pairs as separate args\").
-    (and (>= (count args) 2)
-         (branch-pair? (nth args 0)))
-    (let [pairs    (vec (take-while branch-pair? args))
-          remainder (drop (count pairs) args)]
+    [(pred :guard (branch-pair? pred)) & extra]
+    (let [pairs    (vec (take-while branch-pair? &match))
+          remainder (drop (count pairs) &match)]
       [pairs (when (= 1 (count remainder)) (first remainder))])
 
     ;; Flat alternating pred/then args (≥4 args). Falls through from "branch pairs as
     ;; separate args" above when the first arg is a non-2-tuple vector like `["=" {} field
     ;; val]`.
-    (>= (count args) 4)
+    (_ :guard (>= (count args) 4))
     (let [n          (count args)
           even-cnt   (- n (rem n 2))
           pred-thens (partition 2 (take even-cnt args))
           default    (when (odd? n) (nth args (dec n)))]
       [(mapv vec pred-thens) default])
 
-    :else nil))
+    _ nil))
 
-(defn- case-clause? [v]
-  (and (vector? v)
-       (>= (count v) 2)
-       (string? (nth v 0))
-       (map? (nth v 1))
-       (contains? #{"case" "if"} (nth v 0))))
-
-(defn- normalise-case-args
-  "Inspect the args of `clause`; if they match a recognised shape, return the clause with
-  canonical args (uniformly stripping any trailing `else` branch from the pairs vector).
-  Unrecognised args pass through untouched."
-  [clause]
-  (let [head (nth clause 0)
-        opts (nth clause 1)
-        args (subvec clause 2)]
-    (if-let [[branches default] (classify-case-args args)]
-      (let [canonical-args (canonical-case-args branches default)
-            new-clause     (into [head opts] canonical-args)]
-        ;; Idempotency: only return the rewritten form when it's actually different.
-        ;; Identical → the input was already canonical.
-        (if (= new-clause clause) clause new-clause))
-      clause)))
-
-(defn- normalise-case-clauses*
-  [form]
-  (walk/postwalk
-   (fn [node]
-     (if (case-clause? node)
-       (normalise-case-args node)
-       node))
-   form))
+(defn- normalise-case-clauses* [form]
+  (match/replace form
+    [(head :guard #{"case" "if"}) (opts :guard map?) & args]
+    (let [canonical-args (if-let [[branches default] (classify-case-args args)]
+                           (canonical-case-args branches default)
+                           args)]
+      (into [head opts] (map #(&recur % nil)) canonical-args))))
 
 ;;; ============================================================
 ;;; Pass 1.82 -- normalise filter clauses where the LLM passed a values-list as a single
@@ -829,20 +668,26 @@
                  (values-list? values-slot))
         [head (if opts-at (nth node 1) {}) lhs values-slot]))))
 
+(defn- in-not-in-values-list-clause [node]
+  (list-value-comparison-clause #{"in" "not-in"} node))
+
+(defn- eq-values-list-clause [node]
+  (list-value-comparison-clause #{"=" "!="} node))
+
 (defn- normalise-list-value-comparisons*
   "Pre-Pass-1 sweep: splat values-list args of `in`/`not-in` and rewrite `=`/`!=` against a
   values-list to `in`/`not-in`. Runs *before* `ensure-clause-options*` because Pass 1 would
   otherwise mis-identify a 2-element values-list (e.g. `[\"alice\" \"bob\"]`) as a bare
   clause and corrupt it by inserting `{}` between the two scalars."
   [form]
-  (walk/postwalk
-   (fn [node]
-     (or (when-let [[head opts lhs values] (list-value-comparison-clause #{"in" "not-in"} node)]
-           (splat-in-values-clause head opts lhs values))
-         (when-let [[head opts lhs values] (list-value-comparison-clause #{"=" "!="} node)]
-           (splat-in-values-clause (=->in-head head) opts lhs values))
-         node))
-   form))
+  (match/replace form
+    (_ :guard in-not-in-values-list-clause)
+    (let [[head opts lhs values] (in-not-in-values-list-clause &match)]
+      (&recur (splat-in-values-clause head opts lhs values)))
+
+    (_ :guard eq-values-list-clause)
+    (let [[head opts lhs values] (eq-values-list-clause &match)]
+      (&recur (splat-in-values-clause (=->in-head head) opts lhs values)))))
 
 ;;; ============================================================
 ;;; Pass 1.83 -- unwrap boolean wrapper clauses.
@@ -885,12 +730,8 @@
 
 (defn- unwrap-boolean-wrappers*
   [form]
-  (walk/postwalk
-   (fn [node]
-     (if (boolean-wrapper-clause? node)
-       (unwrap-boolean-wrapper node)
-       node))
-   form))
+  (match/replace form
+    (_ :guard boolean-wrapper-clause?) (&recur (unwrap-boolean-wrapper &match))))
 
 ;;; ============================================================
 ;;; Pass 1.87 -- swap out-of-order literal bounds in `between` clauses.
@@ -948,15 +789,17 @@
        (= "between" (nth v 0))
        (map? (nth v 1))))
 
+(defn- swappable-between-clause? [node]
+  (and (between-clause? node)
+       (bounds-comparable-and-swappable? (nth node 3) (nth node 4))))
+
 (defn- swap-between-bounds*
   [form]
-  (walk/postwalk
-   (fn [node]
-     (if (and (between-clause? node)
-              (bounds-comparable-and-swappable? (nth node 3) (nth node 4)))
-       (-> node (assoc 3 (nth node 4)) (assoc 4 (nth node 3)))
-       node))
-   form))
+  (match/replace form
+    (_ :guard swappable-between-clause?)
+    ;; &recur: after the swap the bounds compare in order, so `swappable-between-clause?` no
+    ;; longer fires on the result -- this just resumes descent into the clause.
+    (&recur (-> &match (assoc 3 (nth &match 4)) (assoc 4 (nth &match 3))))))
 
 ;;; ============================================================
 ;;; Pass 1.86 -- wrap bare ISO-date string bounds in `between` clauses as
@@ -1014,17 +857,19 @@
       (iso-date-string? lo)
       (iso-date-string? hi)))
 
+(defn- between-needs-iso-wrap-clause? [node]
+  (and (between-clause? node)
+       (between-needs-iso-wrap? (nth node 3) (nth node 4))))
+
 (defn- wrap-iso-date-bounds*
   [form]
-  (walk/postwalk
-   (fn [node]
-     (if (and (between-clause? node)
-              (between-needs-iso-wrap? (nth node 3) (nth node 4)))
-       (-> node
-           (assoc 3 (wrap-iso-date (nth node 3)))
-           (assoc 4 (wrap-iso-date (nth node 4))))
-       node))
-   form))
+  ;; No `&recur`: a wrapped ISO bound becomes an `absolute-datetime` clause, which is itself
+  ;; temporal-shaped, so `between-needs-iso-wrap-clause?` would fire on the result forever.
+  (match/replace form
+    (_ :guard between-needs-iso-wrap-clause?)
+    (-> &match
+        (assoc 3 (wrap-iso-date (nth &match 3)))
+        (assoc 4 (wrap-iso-date (nth &match 4))))))
 
 ;;; ============================================================
 ;;; Pass 1.865 -- wrap bare `"now"` string literals in temporal contexts as the canonical
@@ -1122,26 +967,12 @@
 ;;; sequential-of-clause and the predicate no longer matches.
 ;;; ============================================================
 
-(defn- single-clause-shape? [v]
-  (and (vector? v)
-       (>= (count v) 2)
-       (string? (nth v 0))
-       (map? (nth v 1))))
-
-(defn- normalise-fields-key [m]
-  (let [fields (get m "fields")]
-    (if (single-clause-shape? fields)
-      (assoc m "fields" [fields])
-      m)))
-
 (defn- normalise-fields-shape*
   [form]
-  (walk/postwalk
-   (fn [node]
-     (if (and (map? node) (contains? node "fields"))
-       (normalise-fields-key node)
-       node))
-   form))
+  (match/replace form
+    {"fields" (:and single-clause
+                    [(_ :guard string?) (_ :guard map?) & _])}
+    (&recur (assoc &match "fields" [single-clause]))))
 
 ;;; ============================================================
 ;;; Pass 1.5 -- normalize `expressions:` shape (map -> sequential; stamp `lib/expression-name`)
@@ -1176,38 +1007,19 @@
       clause
       (assoc clause 1 (assoc opts "lib/expression-name" expr-name)))))
 
-(defn- normalize-stage-expressions
-  [stage]
-  (let [exprs (get stage "expressions")]
-    (cond
-      ;; Map-shape: {Name clause, ...} -> [clause-with-name ...]
-      (map? exprs)
-      (assoc stage "expressions"
-             (into []
-                   (keep (fn [[expr-name clause]]
-                           (when (expression-clause? clause)
-                             (stamp-expression-name clause expr-name))))
-                   exprs))
-
-      ;; Sequential: leave as-is (name lives in each clause's options; schema enforces).
-      (sequential? exprs)
-      stage
-
-      ;; Missing or something we don't understand: leave alone.
-      :else
-      stage)))
-
 (defn- normalize-expressions-shape*
-  "Walk the query and, for every map that has an `\"expressions\"` key, convert a map-shape
-  expressions block into the canonical sequential shape with `lib/expression-name` stamped
-  from the map key. Idempotent: sequential input passes through unchanged."
+  "Walk the query and, for every map that has a map-shape `\"expressions\"` key, convert it
+  into the canonical sequential shape with `lib/expression-name` stamped from the map key.
+  Idempotent: sequential input passes through unchanged."
   [form]
-  (walk/postwalk
-   (fn [node]
-     (if (and (map? node) (contains? node "expressions"))
-       (normalize-stage-expressions node)
-       node))
-   form))
+  (match/replace form
+    {"expressions" (exprs :guard map?)}
+    (&recur (assoc &match "expressions"
+                   (into []
+                         (keep (fn [[expr-name clause]]
+                                 (when (expression-clause? clause)
+                                   (stamp-expression-name clause expr-name))))
+                         exprs)))))
 
 ;;; ============================================================
 ;;; Pass 1.9 -- stamp top-level `database:` from the first stage
@@ -1283,9 +1095,7 @@
 
 (defn- top-level-query-map?
   [m]
-  (and (map? m)
-       (contains? m "database")
-       (contains? m "stages")))
+  (match/matches? m {"database" _, "stages" _}))
 
 (defn- join-like-map?
   "A map that looks like an explicit join: it carries join-only keys (`conditions`, or
@@ -1312,28 +1122,17 @@
               ["source-table" "source-card" "filters" "aggregation"
                "breakout" "order-by" "fields" "joins" "expressions" "limit"]))))
 
-(defn- infer-query-lib-type [m]
-  (if (and (top-level-query-map? m) (not (contains? m "lib/type")))
-    (assoc m "lib/type" "mbql/query")
-    m))
-
-(defn- infer-join-lib-type [m]
-  (if (and (join-like-map? m) (not (contains? m "lib/type")))
-    (assoc m "lib/type" "mbql/join")
-    m))
-
-(defn- infer-stage-lib-type [m]
-  (if (and (stage-like-map? m) (not (contains? m "lib/type")))
-    (assoc m "lib/type" "mbql.stage/mbql")
-    m))
+(defn- needs-lib-type-marker? [m]
+  (and (map? m)
+       (not (contains? m "lib/type"))
+       (or (top-level-query-map? m) (join-like-map? m) (stage-like-map? m))))
 
 (defn- ensure-lib-types* [form]
-  (walk/postwalk
-   (fn [node]
-     (if (map? node)
-       (-> node infer-query-lib-type infer-join-lib-type infer-stage-lib-type)
-       node))
-   form))
+  (match/replace form
+    (_ :guard needs-lib-type-marker?)
+    (&recur (assoc &match "lib/type" (cond (top-level-query-map? &match) "mbql/query"
+                                           (join-like-map? &match) "mbql/join"
+                                           (stage-like-map? &match) "mbql.stage/mbql")))))
 
 ;;; ============================================================
 ;;; Pass 2.7 -- rewrite inline aggregation expressions in `order-by` to aggregation refs
@@ -1366,19 +1165,12 @@
   against the stage's `aggregation` entry without being thrown off by `lib/uuid` differences
   or unrelated option keys.
 
-  Walks via `postwalk` and uses the same `clause-like?` predicate as the options-insertion
-  pass, so map-entries, FK-paths, and non-clause vectors are left alone."
+  Uses the same `clause-like?` predicate as the options-insertion pass, so FK-paths and
+  non-clause vectors are left alone."
   [form]
-  (walk/postwalk
-   (fn [node]
-     (if (and (vector? node)
-              (not (map-entry? node))
-              (clause-like? node)
-              (>= (count node) 2)
-              (map? (nth node 1)))
-       (into [(first node)] (subvec node 2))
-       node))
-   form))
+  (match/replace form
+    (:and (_ :guard clause-like?) [op (_ :guard map?) & args])
+    (&recur (into [op] args))))
 
 (defn- ensure-aggregation-uuid
   "Return a tuple `[stamped-aggregation uuid]`. If the aggregation already has a `lib/uuid` in
@@ -1471,7 +1263,7 @@
 ;;; canonical form with `base-type`/`effective-type` inferred from the aggregation head.
 ;;;
 ;;; Same-stage refs only. Cross-stage aggregation references (a stage-N+1 `:aggregation`
-;;; ref pointing at a stage-N aggregation) are **out of scope** for this pass - pMBQL
+;;; ref pointing at a stage-N aggregation) are **out of scope** for this pass - MBQL 5
 ;;; actually forbids that shape; the correct downstream form is a cross-stage field ref by
 ;;; the aggregation's column name, which Pass 4 handles once the column name is known.
 ;;; An out-of-range or no-aggregations stage raises an `:agent-error?` ex-info with a
@@ -1577,13 +1369,8 @@
   whether to complain about a missing `aggregation:` vector (if there are no integer refs
   and no `aggregation:` block, it's a perfectly valid stage)."
   [stage]
-  (let [found? (atom false)]
-    (walk/postwalk
-     (fn [n]
-       (when (integer-index-agg-ref? n) (reset! found? true))
-       n)
-     (dissoc stage "aggregation"))
-    @found?))
+  (some? (match/match-one (dissoc stage "aggregation")
+           (_ :guard integer-index-agg-ref?) true)))
 
 (defn- resolve-integer-agg-refs-in-stage
   "Resolve all integer-index aggregation refs in a single stage to canonical UUID form.
@@ -1629,7 +1416,7 @@
 ;;;
 ;;; lib's canonical shape forbids `[aggregation, {}, <uuid>]` to appear inside a stage's
 ;;; `filters:` (or `breakout:`, `expressions:`) - that's a HAVING-clause situation in SQL
-;;; terms, and in pMBQL it must be expressed as a *second stage* whose `filters:` reference
+;;; terms, and in MBQL 5 it must be expressed as a *second stage* whose `filters:` reference
 ;;; the aggregation's output column by name. lib's schema is shape-only and does not catch
 ;;; this; the broken query goes through validate, resolve, and only fails at SQL-generation
 ;;; time (or, worse, silently produces wrong results). LLMs habitually write the single-
@@ -1731,18 +1518,8 @@
   "True if `form` contains any `[aggregation, opts, <uuid>]` clause whose uuid is in
   `same-stage-uuids`."
   [form same-stage-uuids]
-  (let [found? (atom false)]
-    (walk/postwalk
-     (fn [n]
-       (when (and (vector? n)
-                  (>= (count n) 3)
-                  (= "aggregation" (nth n 0))
-                  (string? (nth n 2))
-                  (contains? same-stage-uuids (nth n 2)))
-         (reset! found? true))
-       n)
-     form)
-    @found?))
+  (some? (match/match-one form
+           ["aggregation" _ (s :guard (and (string? s) (contains? same-stage-uuids s))) & _] true)))
 
 (defn- aggregation-uuid->column-name
   "Build a `{uuid → column-name}` map for the stage's aggregation vector. Returns `nil` when
@@ -1819,7 +1596,7 @@
               (some? (get stage "limit"))
               (seq (get stage "fields")))
           (throw (ex-info
-                  (tru "Detected a post-aggregation filter alongside `order-by:`, `limit:`, or `fields:` in the same stage. pMBQL requires the filter in a separate stage, but those trailing clauses cannot be safely relocated — they may reference pre-aggregation columns that don''t survive the split. Please author this as two stages explicitly: stage 0 with `source-table`, `aggregation`, `breakout`, and any pre-aggregation `filters`; stage 1 with the post-aggregation `filters`, plus `order-by` / `limit` / `fields` that reference the aggregation''s output via cross-stage `[\"field\", (empty opts), \"<column-name>\"]` refs.")
+                  (tru "Detected a post-aggregation filter alongside `order-by:`, `limit:`, or `fields:` in the same stage. MBQL 5 requires the filter in a separate stage, but those trailing clauses cannot be safely relocated — they may reference pre-aggregation columns that don''t survive the split. Please author this as two stages explicitly: stage 0 with `source-table`, `aggregation`, `breakout`, and any pre-aggregation `filters`; stage 1 with the post-aggregation `filters`, plus `order-by` / `limit` / `fields` that reference the aggregation''s output via cross-stage `[\"field\", (empty opts), \"<column-name>\"]` refs.")
                   {:agent-error? true
                    :error        :post-agg-filter-with-trailing-clauses
                    :stage        stage}))
@@ -1836,7 +1613,7 @@
                                  "filters"  moved-filters}]
               [s0 s1])
             (throw (ex-info
-                    (tru "Detected a post-aggregation filter (a filter referencing an aggregation from the same stage). pMBQL requires this in a separate stage. Auto-fix is unsafe here — either an aggregation''s output column name cannot be derived (e.g. a `metric` reference or unknown head), or two aggregations in this stage would produce the same column name (e.g. two `sum` aggregations on different fields, which lib disambiguates as `sum` / `sum_2` based on field order). Please refactor to multi-stage manually: put the aggregations in stage 0, and the filter in stage 1 referencing the column via a cross-stage `[\"field\", (empty opts), \"<column-name>\"]` clause. Use an explicit aggregation with a `name` opts override (e.g. `[\"sum\", (opts with key \"name\" → \"sum_total\"), …]`) if you need stable cross-stage names.")
+                    (tru "Detected a post-aggregation filter (a filter referencing an aggregation from the same stage). MBQL 5 requires this in a separate stage. Auto-fix is unsafe here — either an aggregation''s output column name cannot be derived (e.g. a `metric` reference or unknown head), or two aggregations in this stage would produce the same column name (e.g. two `sum` aggregations on different fields, which lib disambiguates as `sum` / `sum_2` based on field order). Please refactor to multi-stage manually: put the aggregations in stage 0, and the filter in stage 1 referencing the column via a cross-stage `[\"field\", (empty opts), \"<column-name>\"]` clause. Use an explicit aggregation with a `name` opts override (e.g. `[\"sum\", (opts with key \"name\" → \"sum_total\"), …]`) if you need stable cross-stage names.")
                     {:agent-error? true
                      :error        :post-agg-filter-needs-multi-stage
                      :stage        stage}))))))))
@@ -1867,9 +1644,10 @@
 ;;; ============================================================
 
 (defn- field-clause?
-  "A repaired field clause of shape `[\"field\" <opts-map> <portable-fk-vector>]`. We require the
-  opts map to be a real map and the portable FK to be a vector of >= 4 elements (DB, SCHEMA,
-  TABLE, FIELD, …)."
+  "A repaired field clause of shape `[\"field\" <opts-map> <target>]` whose target names a
+  concrete column. We require the opts map to be a real map and the target to be either a
+  portable FK vector of >= 4 elements (DB, SCHEMA, TABLE, FIELD, …) or — on a surface that
+  accepts numeric ids — a numeric field id."
   [v]
   (and (vector? v)
        (not (map-entry? v))
@@ -1877,7 +1655,8 @@
        (= "field" (nth v 0))
        (map? (nth v 1))
        (let [fk (nth v 2)]
-         (and (vector? fk) (>= (count fk) 4)))))
+         (or (and (vector? fk) (>= (count fk) 4))
+             (and (pos-int? fk) resolve/*numeric-ids-allowed?*)))))
 
 (defn- try-resolve-source-table-id
   "Resolve the stage's `source-table` portable FK to a numeric id. Returns nil on any failure
@@ -1886,17 +1665,30 @@
   surface with a better message."
   [import-resolver source-table-fk]
   (try
-    (when (and import-resolver (vector? source-table-fk) (= 3 (count source-table-fk)))
+    (cond
+      (and (pos-int? source-table-fk) resolve/*numeric-ids-allowed?*)
+      source-table-fk
+
+      (and import-resolver (vector? source-table-fk) (= 3 (count source-table-fk)))
       (resolve/import-table-fk import-resolver source-table-fk))
     (catch Exception _ nil)))
 
+(defn- try-resolve-field-id
+  "Resolve a field target — a portable field FK or a numeric field id — to a numeric field id.
+  Walks JSON-unfolded parent chains via the resolver's `import-field-fk`. Returns nil on failure."
+  [import-resolver field-fk]
+  (try
+    (if (pos-int? field-fk)
+      field-fk
+      (resolve/import-field-fk import-resolver field-fk))
+    (catch Exception _ nil)))
+
 (defn- try-resolve-field-target-table-id
-  "Resolve the target-table-id of a portable field FK, by looking up the field and following its
-  `:table-id`. Walks JSON-unfolded parent chains via the resolver's `import-field-fk`. Returns
-  nil on failure."
+  "Resolve the target-table-id of a field target — a portable field FK or a numeric field id —
+  by looking up the field and following its `:table-id`. Returns nil on failure."
   [mp import-resolver field-fk]
   (try
-    (when-let [fid (resolve/import-field-fk import-resolver field-fk)]
+    (when-let [fid (try-resolve-field-id import-resolver field-fk)]
       (:table-id (lib.metadata.protocols/field mp fid)))
     (catch Exception _ nil)))
 
@@ -1955,12 +1747,18 @@
           (let [candidates (get outbound-fks-by-target target-table-id)]
             (case (count candidates)
               0 (let [src-name (display-source-table mp source-table-id)
-                      tbl-name (nth fk 2)]
-                  (throw (ex-info (tru "Field {0} is on table {1} but there is no foreign key from the source table {2} to {3}. Either add an explicit joins: entry, or use a field from the source table."
+                      ;; MBQL 5 can carry `fk` as a numeric id rather than a `[db schema table field]`
+                      ;; vector. For the portable form the vector already carries the table's own
+                      ;; name; for the numeric form we name the table by its bare id rather than
+                      ;; reading it back off the metadata provider (a plain id, not `pr-str`, which
+                      ;; would render `"42"` and read as a table literally named 42).
+                      tbl-name (if (vector? fk)
+                                 (pr-str (nth fk 2))
+                                 (str target-table-id))]
+                  (throw (ex-info (tru "Field {0} is on table {1}, which has no foreign key from the source table {2}, so it cannot be reached implicitly. To group or filter by a column from that table, add an explicit `joins:` entry and reference the field using the join alias. If you are aggregating a metric that relates to that table (metrics can join tables that have no foreign key), its dimensions list the exact join clause to paste into `joins:` and the columns it unlocks. Otherwise use a field from the source table."
                                        (display-portable fk)
-                                       (pr-str tbl-name)
-                                       (pr-str src-name)
-                                       (pr-str tbl-name))
+                                       tbl-name
+                                       (pr-str src-name))
                                   {:status-code  400
                                    :error        :no-fk-path
                                    :agent-error? true
@@ -1975,10 +1773,11 @@
               ;; Deliberately do NOT enumerate the candidate FK columns: the metadata provider
               ;; is un-sandboxed and any leaked `[db schema table field]` path could surface
               ;; bridge-table column names the caller is not permitted to see (`:agent-error?`
-              ;; relays the message verbatim to the user). The LLM can recover by calling
-              ;; `entity_details` on the source table to inspect available foreign-key columns.
+              ;; relays the message verbatim to the user). The LLM can recover by listing the
+              ;; source table's fields with the surface's own discovery tool to inspect the
+              ;; available foreign-key columns.
               (let [src-name (display-source-table mp source-table-id)]
-                (throw (ex-info (tru "Field {0} can be reached from {1} via {2} foreign keys. Specify the `source-field` option on the field clause to disambiguate; call `entity_details` on the source table to list the available foreign-key columns."
+                (throw (ex-info (tru "Field {0} can be reached from {1} via {2} foreign keys. Specify the `source-field` option on the field clause to disambiguate."
                                      (display-portable fk)
                                      (pr-str src-name)
                                      (count candidates))
@@ -2182,7 +1981,7 @@
                  mp import-resolver export-resolver))))
 
 ;;; ============================================================
-;;; Pass 4 -- infer base-type / effective-type on cross-stage field references
+;;; Passes 4.5 and 5 -- infer base-type / effective-type on cross-stage field references
 ;;;
 ;;; A cross-stage field reference looks like `["field" {opts} "<column-name>"]` where the
 ;;; third element is a **string** (the column's name in the previous stage's output) rather
@@ -2193,9 +1992,9 @@
 ;;; Strategy:
 ;;;   * Walk stages left-to-right.
 ;;;   * Before processing stage `i` (i ≥ 1), build a mini-query consisting of stages[0..i-1]
-;;;     and resolve it. Call `lib/returned-columns` on the result; index by `:name`.
-;;;   * Walk stage[i] (skipping descent into `joins` subtrees - those have their own
-;;;     resolution context). For every `["field" opts <string>]` clause:
+;;;     and resolve it. Match refs to its `lib/returned-columns` by the names lib resolves.
+;;;   * Walk stage[i], including its joins' `conditions` but not their [[hidden-join-keys]]: a
+;;;     join's own `stages` have their own resolution context. For every `["field" opts <string>]` clause:
 ;;;       - If `opts` already has `"base-type"`, leave it alone (idempotent).
 ;;;       - If the name is unknown to the previous stage, leave it alone (the resolver will
 ;;;         report the real error with a better message).
@@ -2208,17 +2007,45 @@
 ;;; is cached, and we only do this for queries that actually have multiple stages.
 ;;; ============================================================
 
+(defn- stage-join-aliases [stage]
+  (into #{} (keep #(when (map? %) (get % "alias"))) (get stage "joins")))
+
+(defn- hidden-join-keys
+  "Return the keys of `join` that the cross-stage passes leave alone.
+  These are its own `stages`, and its `fields` when it has no alias."
+  [join]
+  ;; Refs in an alias-less join's `fields` can't be told from refs to the previous stage, and validation reports the
+  ;; missing alias.
+  (cond-> ["stages"]
+    (not (non-blank-string? (get join "alias"))) (conj "fields")))
+
+(defn- without-join-stages
+  "Return `stage` without its joins' [[hidden-join-keys]], keeping the stage's own clauses and the rest of each join."
+  [stage]
+  (cond-> stage
+    (sequential? (get stage "joins"))
+    (update "joins" (partial mapv #(if (map? %) (apply dissoc % (hidden-join-keys %)) %)))))
+
+(defn- postwalk-outside-join-stages
+  "Apply `f` with `walk/postwalk` to the parts of `stage` that [[without-join-stages]] keeps.
+  Each join's [[hidden-join-keys]] come back unchanged."
+  [f stage]
+  (let [joins (get stage "joins")]
+    (cond-> (walk/postwalk f (without-join-stages stage))
+      (sequential? joins)
+      (update "joins" #(mapv (fn [walked join]
+                               (cond-> walked
+                                 (map? join) (merge (select-keys join (hidden-join-keys join)))))
+                             %
+                             joins)))))
+
 (defn- string-cross-stage-field-clause?
-  "`[\"field\" <opts-map> <string>]` - a cross-stage column reference by name. We require
-  the opts map to be a real map and the third element to be a non-blank string. Anything else
-  (FK vector, missing slot, non-map opts) is left to [[field-clause?]] / the resolver."
-  [v]
-  (and (vector? v)
-       (not (map-entry? v))
-       (= 3 (count v))
-       (= "field" (nth v 0))
-       (map? (nth v 1))
-       (non-blank-string? (nth v 2))))
+  "True if `v` is a string-named field ref to a previous-stage column of a stage whose joins are
+  aliased `join-aliases`. A ref through one of those aliases names a join's column instead."
+  [join-aliases v]
+  (and (not (map-entry? v))
+       (match/matches? v (:and ["field" (_ :guard map?) (_ :guard non-blank-string?)]))
+       (not (contains? join-aliases (get (nth v 1) "join-alias")))))
 
 (defn- types-from-column
   "Pull `\"base-type\"` (and optionally `\"effective-type\"`) off a `lib/returned-columns`
@@ -2232,30 +2059,57 @@
         (assoc "effective-type" (let [et (:effective-type col)]
                                   (if (keyword? et) (subs (str et) 1) (str et))))))))
 
-(defn- mini-resolved-columns-by-name
-  "Resolve `stages[0..idx-1]` as a self-contained query, run it through `lib/query`, and return
-  a `{column-name → {\"base-type\" ..., \"effective-type\" ...}}` map for the columns the
-  prefix returns.
+(defn- column-descriptors
+  "Build the cross-stage match oracle from a `lib/returned-columns` sequence, as a vector of descriptors:
 
-  Returns `nil` (logged at debug) if anything in the resolve / lib/query path throws. The
-  enclosing pass treats `nil` as 'skip this stage's repairs and let downstream surface the real
-  error'."
-  [mp query stage-idx content-store]
+    {:name              <machine name>
+     :desired-alias     <alias>
+     :deduplicated-name <name>
+     :display-name      <display name>
+     :join-alias        <alias of the join the column came through> | nil
+     :id                <field id> | nil
+     :types             {\"base-type\" …} | nil}
+
+  The desired alias and the deduplicated name are the names lib resolves a by-name ref against.
+  The display name lets [[match-cross-stage-column]] recover a ref the LLM wrote with the UI label, such as
+  `\"Max of Instance Has SC\"`, instead of the machine name `max`.
+  The join alias says which of the previous stage's joins the column came through.
+  The types are nil when the column has no usable `base-type`."
+  [cols]
+  (mapv (fn [col]
+          {:name              (:name col)
+           :desired-alias     (:lib/desired-column-alias col)
+           :deduplicated-name (:lib/deduplicated-name col)
+           :display-name      (:display-name col)
+           :join-alias        (:lib/original-join-alias col)
+           :id                (:id col)
+           :types             (types-from-column col)})
+        cols))
+
+(defn- stages-query
+  "Return `stages` as a standalone query against `database`, which may be nil."
+  [database stages]
+  (cond-> {"lib/type" "mbql/query", "stages" stages}
+    database (assoc "database" database)))
+
+(defn- resolved-columns
+  "Resolve `stages` as a standalone query against `database` and return their returned columns as
+  a vector of [[column-descriptors]], or nil when anything in the resolve path throws. `what`
+  names the stages in the debug log."
+  [mp database stages content-store what]
   (try
-    (let [prefix-stages (subvec (get query "stages") 0 stage-idx)
-          prefix-query  (assoc query "stages" prefix-stages)
-          resolved      (repr.resolve/resolve-query mp prefix-query content-store)
-          lib-q         (lib/query mp resolved)
-          cols          (lib/returned-columns lib-q)]
-      (into {}
-            (keep (fn [col]
-                    (when-let [types (types-from-column col)]
-                      [(:name col) types])))
-            cols))
+    (let [resolved (repr.resolve/resolve-query mp (stages-query database stages) content-store)]
+      (column-descriptors (lib/returned-columns (lib/query mp resolved))))
     (catch Exception e
-      (log/debugf e "[repr-repair] mini-resolve of stages[0..%d] failed; skipping cross-stage type inference for stage %d"
-                  (dec stage-idx) stage-idx)
+      (log/debugf "[repr-repair] resolve of %s failed; skipping field-type inference: %s" what (ex-message e))
       nil)))
+
+(defn- mini-resolved-columns
+  "The [[resolved-columns]] of the stages before `stage-idx`: the columns that stage can reference.
+  `nil` means 'skip this stage's repairs and let downstream surface the real error'."
+  [mp query stage-idx content-store]
+  (resolved-columns mp (get query "database") (subvec (get query "stages") 0 stage-idx) content-store
+                    (format "stages[0..%d] (prefix of stage %d)" (dec stage-idx) stage-idx)))
 
 (defn- strip-surrounding-double-quotes
   "If `s` is wrapped in a matched pair of leading/trailing double-quote characters, return the
@@ -2283,104 +2137,119 @@
     (-> s u/lower-case-en (str/replace #"[-\s]+" "_"))))
 
 (defn- match-cross-stage-column
-  "Find the canonical column entry in `name->types` for `col-name`. Returns `[canonical-name
-  types]` or `nil` when no column matches.
+  "Find the column in `cols`, a vector of [[column-descriptors]], that `col-name` refers to.
+  Returns `[name types]`, where `name` is the spelling the ref should carry, or nil when no column matches.
 
   Tries, in order:
-    1. an exact match;
-    2. the double-quote-stripped name (only when stripping actually resolves);
-    3. a loose match that folds case and hyphens/whitespace to underscores, but **only when
-       exactly one** real column matches - so `count-where` resolves to `count_where` while
-       genuine ambiguity is left for the resolver to report.
+    1. an exact match on a name lib resolves: the desired alias, then the deduplicated name, then `:name`.
+       The ref keeps its spelling, since a nested join's column is `P__NAME` to lib even when its `:name` is `NAME`;
+    2. the same match with surrounding double quotes stripped, giving the stripped spelling;
+    3. with `join-alias`, a loose match on the desired alias without its `join-alias__` prefix, which folds case and
+       hyphens/whitespace to underscores, but **only when exactly one** real column matches - so `Sum` finds a
+       joined `sum` that the previous stage deduplicated to `sum_2`.
+       It comes first because, as with exact matches, the join's own name wins over a deduplicated `:name`;
+    4. the same loose match on `:name` - so `count-where` resolves to `count_where`;
+    5. a loose `:display-name` match (same folding, same one-hit guard) - so a ref the LLM
+       wrote with the UI label (`\"Max of Instance Has SC\"`) recovers the machine name (`max`).
 
-  A column whose name legitimately needs quotes (vanishingly rare) is never clobbered, and
-  unmatched names are passed through for the resolver to surface with a better message."
-  [name->types col-name]
-  (let [stripped (strip-surrounding-double-quotes col-name)]
-    (cond
-      (contains? name->types col-name)
-      [col-name (get name->types col-name)]
-
-      (and (not= stripped col-name) (contains? name->types stripped))
-      [stripped (get name->types stripped)]
-
-      :else
-      (let [target (normalize-col-key stripped)
-            hits   (when target
-                     (filter #(= target (normalize-col-key %)) (keys name->types)))]
-        (when (= 1 (count hits))
-          (let [canon (first hits)]
-            [canon (get name->types canon)]))))))
+  Genuine ambiguity (more than one loose hit) is left unmatched at each layer.
+  A column whose name legitimately needs quotes (vanishingly rare) is never clobbered.
+  With `join-alias`, each exact match tries `join-alias__name` before the name itself, keeping the ref's spelling.
+  Loose matches through `join-alias` use a spelling that resolves back to the same column."
+  ([cols col-name]
+   (match-cross-stage-column cols col-name nil))
+  ([cols col-name join-alias]
+   (let [stripped   (strip-surrounding-double-quotes col-name)
+         find-on    (fn [k n] (some #(when (= n (k %)) %) cols))
+         exact      (fn [n] (some #(find-on % n) [:desired-alias :deduplicated-name :name]))
+         prefix     (when join-alias (str join-alias "__"))
+         unprefixed (fn [col]
+                      (let [desired-alias (:desired-alias col)]
+                        (when (and prefix desired-alias (str/starts-with? desired-alias prefix))
+                          (subs desired-alias (count prefix)))))
+         lib-match  (fn [n] (or (when prefix (exact (str prefix n)))
+                                (exact n)))
+         loose-on   (fn [key-fn raw]
+                      (let [target (normalize-col-key raw)
+                            hits   (when target
+                                     (filter #(= target (normalize-col-key (key-fn %))) cols))]
+                        (when (= 1 (count hits))
+                          (first hits))))]
+     (if-let [[spelling match] (some #(when-let [match (lib-match %)] [% match])
+                                     (distinct [col-name stripped]))]
+       [spelling (:types match)]
+       (when-let [match (or (loose-on unprefixed stripped)
+                            (loose-on :name stripped)
+                            (loose-on :display-name stripped))]
+         (let [spelling (or (unprefixed match) (:name match))]
+           ;; A deduplicated name can denote another column after lib adds the join prefix.
+           (when (or (nil? join-alias) (= match (lib-match spelling)))
+             [spelling (:types match)])))))))
 
 (defn- maybe-fill-cross-stage-types
-  "Given a cross-stage field clause and a name→types map, return the clause with its column name
-  canonicalised (surrounding double-quotes stripped when that is what makes it match a real
-  column) and `base-type` / `effective-type` filled in (when missing and known).
+  "Return the by-name field `clause` with the spelling [[match-cross-stage-column]] finds for it in `cols`,
+  and with `base-type` / `effective-type` filled in when missing and known.
+  Returns `clause` unchanged when no column matches.
 
-  Idempotent: once the name is canonical it matches exactly on the next pass (no rename), and
-  once `base-type` is present it is left alone."
-  [clause name->types]
-  (let [opts     (nth clause 1)
-        col-name (nth clause 2)]
-    (if-let [[canonical-name types] (match-cross-stage-column name->types col-name)]
-      (cond-> clause
-        ;; Canonicalise the name when quote-stripping was needed to match. A bare `base-type`
-        ;; stamp without this would leave the ref pointing at a non-existent column.
-        (not= canonical-name col-name)
-        (assoc 2 canonical-name)
-        ;; Stamp inferred types only when the LLM didn't author a `base-type` already.
-        (not (contains? opts "base-type"))
-        (assoc 1 (merge opts types)))
-      clause)))
+  Idempotent: once renamed, the ref matches exactly on the next pass, and a present `base-type` is kept.
+  The optional `join-alias` enables previous-stage join lookup in [[match-cross-stage-column]]."
+  ([clause cols]
+   (maybe-fill-cross-stage-types clause cols nil))
+  ([clause cols join-alias]
+   (let [opts     (nth clause 1)
+         col-name (nth clause 2)]
+     (if-let [[spelling types] (match-cross-stage-column cols col-name join-alias)]
+       (cond-> clause
+         ;; Rename the ref when it matched only after quote-stripping or loose matching.
+         ;; A `base-type` stamp alone would leave it pointing at a column that doesn't exist.
+         (not= spelling col-name)
+         (assoc 2 spelling)
+         ;; Stamp inferred types only when the LLM didn't author a `base-type` already and the
+         ;; matched column actually exposes one.
+         (and types (not (contains? opts "base-type")))
+         (assoc 1 (merge opts types)))
+       clause))))
+
+(defn- cols-through-alias
+  "Return the columns in `cols` that `field-ref` can name: those that came through its join alias, or all of them
+  when it has none.
+  Returns nil when no column came through its join alias."
+  [cols field-ref]
+  (if-let [alias (get (nth field-ref 1) "join-alias")]
+    (not-empty (filterv #(= alias (:join-alias %)) cols))
+    cols))
 
 (defn- infer-cross-stage-field-types-in-stage
-  "Walk one stage and stamp inferred types into every string-named field reference that lacks
-  `\"base-type\"`. Skips descent into `\"joins\"` subtrees - join stages have their own
-  resolution context (the join's own `stages`) and shouldn't reach into their parent stage's
-  previous-stage columns."
-  [stage name->types]
-  (let [joins  (get stage "joins")
-        stage' (cond-> stage (contains? stage "joins") (dissoc "joins"))
-        walked (walk/postwalk
-                (fn [node]
-                  (if (string-cross-stage-field-clause? node)
-                    (maybe-fill-cross-stage-types node name->types)
-                    node))
-                stage')]
-    (cond-> walked
-      (contains? stage "joins") (assoc "joins" joins))))
+  "Stamp types from `cols` on every by-name field ref in `stage` that lacks `\"base-type\"`, including the
+  refs in its joins' `conditions`.
+  A ref through a join alias matches only the columns that came through it, and is left for validation when none did.
+  Skips each join's [[hidden-join-keys]]; its own `stages` resolve on their own and can't reach this stage's columns."
+  [stage cols]
+  (let [aliases (stage-join-aliases stage)]
+    (postwalk-outside-join-stages
+     (fn [node]
+       (if-let [ref-cols (when (string-cross-stage-field-clause? aliases node)
+                           (cols-through-alias cols node))]
+         (maybe-fill-cross-stage-types node ref-cols (get-in node [1 "join-alias"]))
+         node))
+     stage)))
 
 (defn- mini-resolved-columns-for-source-card
   "Resolve a single-stage query consisting only of `{:source-card <entity-id>}` (plus the
   outer `mbql/query` wrapper and the warehouse database name), then return the
-  `lib/returned-columns` output as a `name → types` map in the same shape as
-  [[mini-resolved-columns-by-name]]. Used by [[infer-source-card-field-types*]] to stamp
+  `lib/returned-columns` output as a vector of [[column-descriptors]] in the same shape as
+  [[mini-resolved-columns]]. Used by [[infer-source-card-field-types*]] to stamp
   `base-type` onto `[field, {}, \"<col>\"]` clauses in a stage whose source is a saved
   question / model.
 
   Returns `nil` if anything in the resolve path throws - the resolver will surface the real
   error on the main pipeline. Logged at debug."
   [mp query stage-idx content-store]
-  (let [stage (get-in query ["stages" stage-idx])]
-    (when-let [source-card (get stage "source-card")]
-      (try
-        (let [bare-stage {"lib/type"    "mbql.stage/mbql"
-                          "source-card" source-card}
-              bare-query {"lib/type" "mbql/query"
-                          "database" (get query "database")
-                          "stages"   [bare-stage]}
-              resolved   (repr.resolve/resolve-query mp bare-query content-store)
-              lib-q      (lib/query mp resolved)
-              cols       (lib/returned-columns lib-q)]
-          (into {}
-                (keep (fn [col]
-                        (when-let [types (types-from-column col)]
-                          [(:name col) types])))
-                cols))
-        (catch Exception e
-          (log/debugf e "[repr-repair] source-card resolve of stage %d failed; skipping field-type inference"
-                      stage-idx)
-          nil)))))
+  (when-let [source-card (get-in query ["stages" stage-idx "source-card"])]
+    (let [bare-stage {"lib/type"    "mbql.stage/mbql"
+                      "source-card" source-card}]
+      (resolved-columns mp (get query "database") [bare-stage] content-store
+                        (format "the source-card of stage %d" stage-idx)))))
 
 (defn- infer-source-card-field-types*
   "Stamp `base-type` / `effective-type` onto `[field, opts, \"<col>\"]` clauses in any stage
@@ -2400,11 +2269,201 @@
           q
           (let [stage (get-in q ["stages" i])
                 q'    (if (and (map? stage) (get stage "source-card"))
-                        (if-let [name->types (mini-resolved-columns-for-source-card mp q i content-store)]
-                          (update-in q ["stages" i] infer-cross-stage-field-types-in-stage name->types)
+                        (if-let [cols (mini-resolved-columns-for-source-card mp q i content-store)]
+                          (update-in q ["stages" i] infer-cross-stage-field-types-in-stage cols)
                           q)
                         q)]
             (recur (inc i) q')))))))
+
+;;; ============================================================
+;;; Pass 4.7 -- type and check join-alias field references
+;;;
+;;; A join-alias field ref names a column returned by a join on the same stage. The string-named
+;;; form needs `base-type` like the cross-stage refs above, but Pass 5 skips it: a join's columns
+;;; are not the previous stage's. Each referenced join's own stages are resolved as a standalone
+;;; query, and its returned columns both type the string refs and check every join-alias ref
+;;; against what the join actually returns. A concrete-column ref to a column a grouped join
+;;; doesn't return, or a string ref the LLM typed itself with a name the join doesn't return,
+;;; passes lib and only fails in SQL, so both are caught here too. A plain table join returns
+;;; every column of its table, so a concrete-column ref resolves it only when the ref names another
+;;; table's column. A string ref resolves it as it would any join.
+;;; Lib compiles such a ref against the joined table's column of the same name if there is one,
+;;; giving a wrong answer, and the database rejects it otherwise.
+;;; The refs in a join's own `fields` get its alias first, so they are typed and checked the same way.
+;;; A ref whose alias
+;;; names no join on its stage is a previous-stage ref, typed and checked by Passes 4.5 / 5 / 5.7;
+;;; refs whose join or field can't be resolved are left for the resolver to report.
+;;; ============================================================
+
+(defn- join-alias-string-field-clause? [v]
+  (and (not (map-entry? v))
+       (match/matches? v ["field"
+                          {"join-alias" (_ :guard non-blank-string?)}
+                          (_ :guard non-blank-string?)])))
+
+(defn- join-alias-path-field-clause?
+  "True if `v` is a concrete-column field ref (portable path or numeric id) through an explicit
+  join, other than an implicit join hop from the joined table."
+  [v]
+  (and (field-clause? v)
+       (non-blank-string? (get (nth v 1) "join-alias"))
+       (not (contains? (nth v 1) "source-field"))))
+
+(defn- plain-table-join?
+  "True when `join` is a single stage over a table that neither groups nor narrows its columns, so
+  every column of that table can be referenced through the join."
+  [join]
+  (let [stages (get join "stages")]
+    (and (vector? stages)
+         (= 1 (count stages))
+         (map? (first stages))
+         (contains? (first stages) "source-table")
+         (not-any? #(contains? (first stages) %) ["aggregation" "breakout" "fields"]))))
+
+(defn- other-table-path-refs
+  "The `path-refs` into plain-table `join` whose field belongs to another table, or nil if there are none.
+  A ref is skipped when its field or the join's table can't be resolved."
+  [mp import-resolver join path-refs]
+  (when-let [table-id (try-resolve-source-table-id import-resolver (get-in join ["stages" 0 "source-table"]))]
+    (not-empty (filterv #(when-let [field-table-id (try-resolve-field-target-table-id mp import-resolver (nth % 2))]
+                           (not= field-table-id table-id))
+                        path-refs))))
+
+(defn- join-alias-refs
+  "`stage`'s join-alias string refs (`:named`) and concrete-column join-alias refs (`:path`), each
+  grouped by alias, outside the joins' [[hidden-join-keys]]."
+  [stage]
+  (let [stage' (without-join-stages stage)
+        alias  #(get (nth % 1) "join-alias")]
+    {:named (group-by alias (match/match-many stage' (node :guard (join-alias-string-field-clause? node)) node))
+     :path  (group-by alias (match/match-many stage' (node :guard (join-alias-path-field-clause? node)) node))}))
+
+(defn- bad-join-alias-refs
+  "Returns `{:named [...], :path [...]}`: the distinct `named-refs` naming no column in `cols`, and the distinct
+  `path-refs` whose field matches no column of `cols` by id, or by name among the columns without an id.
+  A path ref whose field can't be resolved is skipped."
+  [mp cols named-refs path-refs import-resolver]
+  (let [returned-ids  (set (keep :id cols))
+        id-less-names (set (keep #(when-not (:id %) (:name %)) cols))
+        bad-named?    #(nil? (match-cross-stage-column cols (nth % 2)))
+        bad-path?     #(when-let [field (some->> (try-resolve-field-id @import-resolver (nth % 2))
+                                                 (lib.metadata.protocols/field mp))]
+                         ;; like lib, fall back to the field's name only for a column without an id, e.g. one
+                         ;; returned through a native card
+                         (and (not (contains? returned-ids (:id field)))
+                              (not (contains? id-less-names (:name field)))))]
+    {:named (into [] (comp (filter bad-named?) (distinct)) named-refs)
+     :path  (into [] (comp (filter bad-path?) (distinct)) path-refs)}))
+
+(defn- field-target-name
+  "The column a field ref's target denotes: the name itself, or `TABLE.FIELD` for a portable path
+  or a numeric field id, so a column isn't mistaken for another table's column of the same name."
+  [mp target]
+  (cond
+    (string? target)  target
+    (vector? target)  (str/join "." (drop 2 target))
+    (pos-int? target) (let [field (lib.metadata.protocols/field mp target)]
+                        (str (:name (lib.metadata.protocols/table mp (:table-id field))) "." (:name field)))))
+
+(defn- repair-join-alias-refs-in-stage
+  "Type `stage`'s join-alias string refs. Returns `{:stage <typed stage>, :problems [...]}`, one
+  problem per join that has refs naming columns it doesn't return."
+  [query mp content-store import-resolver idx stage]
+  (let [{:keys [named path]} (join-alias-refs stage)
+        checks               (vec (for [join  (when (or (seq named) (seq path)) (get stage "joins"))
+                                        :let  [alias      (when (map? join) (get join "alias"))
+                                               plain?     (plain-table-join? join)
+                                               named-refs (get named alias)
+                                               path-refs  (cond->> (get path alias)
+                                                            ;; a plain table join returns all its table's columns, so it
+                                                            ;; is resolved only for a ref to another table's column
+                                                            plain?
+                                                            (other-table-path-refs mp @import-resolver join))]
+                                        :when (or named-refs path-refs)
+                                        :let  [cols (when (vector? (get join "stages"))
+                                                      (resolved-columns mp (get query "database") (get join "stages") content-store
+                                                                        (format "join %s" (pr-str alias))))]
+                                        :when cols]
+                                    {:alias      alias
+                                     :cols       cols
+                                     :named-refs named-refs
+                                     :path-refs  path-refs
+                                     :plain?     plain?
+                                     :field-refs (set (when (sequential? (get join "fields")) (get join "fields")))}))
+        alias->cols          (into {} (map (juxt :alias :cols)) checks)]
+    {:stage    (cond->> stage
+                 (seq alias->cols)
+                 (postwalk-outside-join-stages
+                  (fn [node]
+                    (if-let [cols (and (join-alias-string-field-clause? node)
+                                       (alias->cols (get (nth node 1) "join-alias")))]
+                      (maybe-fill-cross-stage-types node cols)
+                      node))))
+     :problems (vec (for [{:keys [alias cols named-refs path-refs plain? field-refs]} checks
+                          :let  [{bad-named :named, bad-path :path}
+                                 (bad-join-alias-refs mp cols named-refs path-refs import-resolver)
+                                 bad (into bad-named bad-path)]
+                          :when (seq bad)]
+                      ;; a plain table join's path refs are all to other tables, see `path-refs` above
+                      {:stage                  idx
+                       :join-alias             alias
+                       :clauses                bad
+                       :columns                (vec (distinct (map #(field-target-name mp (nth % 2)) bad)))
+                       :available              (mapv :name cols)
+                       :named?                 (boolean (seq bad-named))
+                       :plain?                 plain?
+                       :other-table?           (boolean (and plain? (some (complement field-refs) bad-path)))
+                       :other-table-in-fields? (boolean (and plain? (some field-refs bad-path)))}))}))
+
+(defn- unresolved-join-alias-fields-error
+  "The `:agent-error?` for `problems`, the join-alias refs naming columns their joins don't return.
+  Its message lists them, then gives the advice each problem's `:named?`, `:plain?`, `:other-table?` and
+  `:other-table-in-fields?` call for."
+  [problems]
+  ;; Only the advice that applies: a ref to another table through a plain table join has nothing to do with display
+  ;; labels or grouped joins. Outside the join, repair routes that ref through a foreign key once `join-alias` goes, or
+  ;; lib does when given both `source-field` options. A join's own `fields` can't take another table's column at all:
+  ;; repair puts the alias back, and lib rejects an implicitly joined column there.
+  (ex-info
+   (str (tru "Some join column references name a column their join doesn''t return: {0}."
+             (str/join "; " (for [{:keys [stage join-alias columns available]} problems]
+                              (tru "stage {0}, join {1} doesn''t return {2} (available: {3})"
+                                   stage
+                                   (pr-str join-alias)
+                                   (str/join ", " (map pr-str columns))
+                                   (str/join ", " available)))))
+        (when (some :named? problems)
+          (str " " (tru "Reference a join column by its machine name (e.g. an aggregation is `min`, `count`, `sum` - never its display label like `Min of X`).")))
+        (when (some (complement :plain?) problems)
+          (str " " (tru "Reference only columns the join returns: a grouped join returns just its breakouts and aggregations.")))
+        (when (some #(or (:other-table? %) (:other-table-in-fields? %)) problems)
+          (str " " (tru "A join of a single table returns only that table''s columns.")))
+        (when (some :other-table? problems)
+          (str " " (tru "To use another table''s column, drop `join-alias` so the table is reached through a foreign key, or set both `source-field` (the foreign key column on the joined table) and `source-field-join-alias` (the join''s alias).")))
+        (when (some :other-table-in-fields? problems)
+          (str " " (tru "To show another table''s column, add a join on that table and list the column in that join''s `fields`."))))
+   {:agent-error? true
+    :error        :unresolved-join-alias-field
+    :problems     problems}))
+
+(defn- repair-join-alias-refs*
+  "Pass 4.7: type the join-alias string field refs of every stage from the referenced joins' returned columns.
+  Raises one `:agent-error?` listing every join-alias ref, across all stages, that names a column its join doesn't
+  return.
+  Only joins named by a string ref or a concrete-column ref are resolved.
+  A concrete-column ref resolves a [[plain-table-join?]] only when it names another table's column."
+  [query mp content-store]
+  (if-not (and mp (map? query) (vector? (get query "stages")))
+    query
+    (let [import-resolver (delay (resolve.mp/import-resolver mp content-store))
+          results         (into [] (map-indexed (fn [idx stage]
+                                                  (if (map? stage)
+                                                    (repair-join-alias-refs-in-stage query mp content-store import-resolver idx stage)
+                                                    {:stage stage})))
+                                (get query "stages"))]
+      (when-let [problems (seq (mapcat :problems results))]
+        (throw (unresolved-join-alias-fields-error (vec problems))))
+      (assoc query "stages" (mapv :stage results)))))
 
 (defn- infer-cross-stage-field-types*
   "Top-level cross-stage field-type inference pass. No-op when the query has fewer than two
@@ -2420,11 +2479,151 @@
              q query]
         (if (>= i n)
           q
-          (let [name->types (mini-resolved-columns-by-name mp q i content-store)
-                q'          (if name->types
-                              (update-in q ["stages" i] infer-cross-stage-field-types-in-stage name->types)
-                              q)]
+          (let [cols (mini-resolved-columns mp q i content-store)
+                q'   (if cols
+                       (update-in q ["stages" i] infer-cross-stage-field-types-in-stage cols)
+                       q)]
             (recur (inc i) q')))))))
+
+;;; ============================================================
+;;; Pass 5.7 -- assert cross-stage / source-card string refs resolved
+;;;
+;;; A `["field" {} "<name>"]` ref into a previous stage or a source-card must name a real
+;;; output column. The inference passes above (4.5 / 5) stamp `base-type` onto every such ref
+;;; that matches; anything still missing `base-type` afterward matched nothing - the LLM
+;;; named a column that doesn't exist (typically a UI display label like "Max of X" instead of
+;;; the machine name "max"). lib's resolver passes a typeless string-named field ref through
+;;; unvalidated, producing a schema-invalid, non-runnable query that silently breaks the
+;;; notebook editor (BOT-1442). This pass turns that silent failure into the same loud,
+;;; retryable `:agent-error?` the LLM already recovers from for dangling `[:expression …]`
+;;; refs, naming the offending column and listing the valid ones.
+;;; ============================================================
+
+(defn- unstamped-cross-stage-ref?
+  "True if `node` is a `[\"field\" {} \"<name>\"]` cross-stage/source-card ref still lacking
+  `base-type` (an LLM-authored `base-type` is left for the resolver / schema to judge)."
+  [join-aliases node]
+  (and (string-cross-stage-field-clause? join-aliases node)
+       (not (contains? (nth node 1) "base-type"))))
+
+(defn- stage-has-unstamped-cross-stage-ref?
+  "True if `stage` has an [[unstamped-cross-stage-ref?]] outside its joins' [[hidden-join-keys]].
+  Lets the assert pass skip the resolving confirmation step on the happy path, where every ref is already typed."
+  [stage]
+  (let [aliases (stage-join-aliases stage)]
+    (some? (match/match-one (without-join-stages stage)
+             (node :guard (unstamped-cross-stage-ref? aliases node)) true))))
+
+(defn- first-unresolved-cross-stage-ref
+  "Return the first [[unstamped-cross-stage-ref?]] clause in `stage` that matches no column in `cols`, or nil.
+  A ref through a join alias matches only the columns that came through it, and is skipped when none did.
+  Skips each join's [[hidden-join-keys]]."
+  [stage cols]
+  (let [aliases (stage-join-aliases stage)]
+    (match/match-one (without-join-stages stage)
+      (node :guard (and (unstamped-cross-stage-ref? aliases node)
+                        (when-let [ref-cols (cols-through-alias cols node)]
+                          (nil? (match-cross-stage-column ref-cols (nth node 2) (get-in node [1 "join-alias"]))))))
+      node)))
+
+(defn- assert-cross-stage-refs-resolved*
+  "Pass 5.7: raise an `:agent-error?` for any string-named cross-stage / source-card field ref
+  that resolves to no real column. No-op when `mp` is nil. Only stages that still carry an
+  unstamped ref pay the cost of re-resolving their column universe to build the message."
+  [query mp content-store]
+  (when-let [stages (and mp (match/match-one query
+                              {"stages" (stages :guard vector?)} stages
+                              _ nil))]
+    (doseq [[idx stage] (map-indexed vector stages)
+            :when        (and (map? stage) (stage-has-unstamped-cross-stage-ref? stage))]
+      (when-let [cols (cond
+                        (get stage "source-card") (mini-resolved-columns-for-source-card mp query idx content-store)
+                        (pos? idx)                (mini-resolved-columns mp query idx content-store))]
+        (when-let [bad (first-unresolved-cross-stage-ref stage cols)]
+          (let [alias     (get (nth bad 1) "join-alias")
+                available (cols-through-alias cols bad)]
+            (throw (ex-info
+                    (tru "No column named {0} is available to reference in this stage. Reference a column by its machine name (e.g. an aggregation is `max`, `count`, `sum` - never its display label like `Max of X`), not a UI label. Available column names: {1}."
+                         (cond-> (pr-str (nth bad 2))
+                           alias (str " from join " (pr-str alias)))
+                         (str/join ", " (map :name available)))
+                    {:agent-error? true
+                     :error        :unresolved-cross-stage-field
+                     :stage        idx
+                     :clause       bad
+                     :available    (mapv :name available)})))))))
+  query)
+
+;;; ============================================================
+;;; Passes 4.5 to 5.7 over every join's own stages
+;;;
+;;; A join's `stages` are a query of their own, with the same kinds of by-name refs.
+;;; Until they are typed, the join can't be resolved, so Pass 4.7 can't type or check refs to its columns either.
+;;; The passes run over each join's stages first, innermost join first.
+;;; An agent error raised inside a join says which join it came from.
+;;; ============================================================
+
+(declare infer-field-types*)
+
+(defn- infer-join-field-types
+  "Return `join` with Passes 4.5 to 5.7 run over its own `stages`, as a query against `database`.
+  Rethrows an agent error from inside with a message naming the join and `stage-idx`, and with `:join-alias`
+  and `:join-stage` added to its data."
+  [join database mp content-store stage-idx]
+  (if-not (and (map? join) (vector? (get join "stages")))
+    join
+    (try
+      (assoc join "stages" (-> (stages-query database (get join "stages"))
+                               (infer-field-types* mp content-store)
+                               (get "stages")))
+      (catch clojure.lang.ExceptionInfo e
+        (if (:agent-error? (ex-data e))
+          (let [alias (get join "alias")
+                where (if (non-blank-string? alias)
+                        (tru "In join {0} of stage {1}" (pr-str alias) stage-idx)
+                        (tru "In a join with no alias in stage {0}" stage-idx))]
+            (throw (ex-info (str where ": " (ex-message e))
+                            (assoc (ex-data e) :join-alias alias :join-stage stage-idx)
+                            e)))
+          (throw e))))))
+
+(defn- with-alias-on-join-fields
+  "Return `join` with its alias on each field ref in its `fields`.
+  Lib's join normalization later adds the alias to every clause there."
+  [join]
+  (let [alias (when (map? join) (get join "alias"))]
+    (cond-> join
+      (and (non-blank-string? alias) (sequential? (get join "fields")))
+      (update "fields" (partial mapv #(cond-> %
+                                        (match/matches? % ["field" (_ :guard map?) _])
+                                        (assoc-in [1 "join-alias"] alias)))))))
+
+(defn- infer-join-field-types-in-stage
+  "Return `stage`, the stage at `idx` of `query`, with [[with-alias-on-join-fields]] and then
+  [[infer-join-field-types]] applied to each of its joins."
+  [query mp content-store idx stage]
+  (if-not (and (map? stage) (sequential? (get stage "joins")))
+    stage
+    (let [database  (get query "database")
+          stage-idx idx]
+      ;; Aliasing the `fields` refs first lets Pass 4.7 type them from the join, and keeps Pass 5 from
+      ;; taking them for refs to the previous stage.
+      (update stage "joins" (partial mapv #(-> %
+                                               with-alias-on-join-fields
+                                               (infer-join-field-types database mp content-store stage-idx)))))))
+
+(defn- infer-field-types*
+  "Run Passes 4.5, 4.7, 5 and 5.7 over `query`, after running them over every join's own stages.
+  No-op without `mp`."
+  [query mp content-store]
+  (if-not (and mp (map? query) (vector? (get query "stages")))
+    query
+    (-> query
+        (update "stages" #(into [] (map-indexed (partial infer-join-field-types-in-stage query mp content-store)) %))
+        (infer-source-card-field-types* mp content-store)
+        (repair-join-alias-refs* mp content-store)
+        (infer-cross-stage-field-types* mp content-store)
+        (assert-cross-stage-refs-resolved* mp content-store))))
 
 ;;; ============================================================
 ;;; Pass 6 -- friendly error messages for silently-accepted-but-wrong shapes.
@@ -2488,22 +2687,13 @@
   Throws `:agent-error?` ex-info on the first offender. Carried over from the sexp
   pipeline's `validate/operators.clj/validate-operator-specific!` `case` branch."
   [form]
-  (walk/postwalk
-   (fn [node]
-     (when (and (vector? node)
-                (not (map-entry? node))
-                (>= (count node) 2)
-                (string? (nth node 0))
-                (contains? #{"case" "if"} (nth node 0))
-                (map? (nth node 1))
-                (contains? (nth node 1) "default"))
-       (throw (ex-info
-               (tru "`case` (and `if`) uses its third positional argument as the fallback value, not a `default` key in the options map. Move the value out of the options map and append it as the third arg of the clause: `[case, <opts>, <branch-pairs>, <default>]`. Omit the third arg entirely if you have no fallback (the result will be null on miss).")
-               {:agent-error? true
-                :error        :case-default-in-opts
-                :clause       node})))
-     node)
-   form))
+  (match/match-one form
+    [#{"case" "if"} {"default" _} & _]
+    (throw (ex-info
+            (tru "`case` (and `if`) uses its third positional argument as the fallback value, not a `default` key in the options map. Move the value out of the options map and append it as the third arg of the clause: `[case, <opts>, <branch-pairs>, <default>]`. Omit the third arg entirely if you have no fallback (the result will be null on miss).")
+            {:agent-error? true
+             :error        :case-default-in-opts
+             :clause       &match}))))
 
 ;;; ----- E3: sexp-legacy top-level operations used as clause heads ---------------------
 
@@ -2526,30 +2716,17 @@
   `[filter, …]`, etc.). lib accepts these silently because they look like generic
   unknown-but-shape-valid clauses; the resulting query produces wrong results or fails
   at SQL-generation time. Carried over from the sexp pipeline's
-  `validate/operators.clj` `top-level-operation` branch.
-
-  Excludes `map-entry?` nodes - postwalk descends into map entries, and a stage's
-  `{\"breakout\" […]}` entry would otherwise look exactly like a `[\"breakout\", …]`
-  clause to this detector."
+  `validate/operators.clj` `top-level-operation` branch."
   [form]
-  (walk/postwalk
-   (fn [node]
-     (when (and (vector? node)
-                (not (map-entry? node))
-                (>= (count node) 1)
-                (string? (nth node 0))
-                (contains? sexp-legacy-top-level-ops (nth node 0)))
-       (let [head (nth node 0)
-             hint (get sexp-legacy-top-level-ops head)]
-         (throw (ex-info
-                 (tru "`{0}` is not a clause in repr; it was a top-level operation in the older sexp pipeline. {1}"
-                      head hint)
-                 {:agent-error? true
-                  :error        :sexp-legacy-op-as-clause
-                  :head         head
-                  :clause       node}))))
-     node)
-   form))
+  (match/match-one form
+    [(head :guard sexp-legacy-top-level-ops) & _]
+    (throw (ex-info
+            (tru "`{0}` is not a clause in repr; it was a top-level operation in the older sexp pipeline. {1}"
+                 head (get sexp-legacy-top-level-ops head))
+            {:agent-error? true
+             :error        :sexp-legacy-op-as-clause
+             :head         head
+             :clause       &match}))))
 
 ;;; ----- E5: blank `[expression, opts, ""]` reference --------------------------------
 
@@ -2562,52 +2739,36 @@
   Carried over from the sexp pipeline's
   `validate/operators.clj/validate-operator-specific!` `expression-ref` branch."
   [form]
-  (walk/postwalk
-   (fn [node]
-     (when (and (vector? node)
-                (not (map-entry? node))
-                (= 3 (count node))
-                (= "expression" (nth node 0))
-                (map? (nth node 1)))
-       (let [name-slot (nth node 2)]
-         (when (or (not (string? name-slot))
-                   (= "" (str/trim (str name-slot))))
-           (throw (ex-info
-                   (tru "`[expression, <opts>, <name>]` reference requires a non-blank string identifier in the third slot, matching an entry in some stage''s `expressions:` block.")
-                   {:agent-error? true
-                    :error        :blank-expression-ref
-                    :clause       node})))))
-     node)
-   form))
+  (match/match-one form
+    ["expression" (_ :guard map?) (name-slot :guard (or (not (string? name-slot)) (str/blank? name-slot)))]
+    (throw (ex-info
+            (tru "`[expression, <opts>, <name>]` reference requires a non-blank string identifier in the third slot, matching an entry in some stage''s `expressions:` block.")
+            {:agent-error? true
+             :error        :blank-expression-ref
+             :clause       &match}))))
 
 ;;; ----- E6: numeric `[field, opts, 100]` (sexp legacy form) -------------------------
 
 (defn- numeric-field-id-error!
   "Detect any `[field, <opts>, <id>]` clause whose third slot is an integer (the sexp /
-  legacy-MBQL numeric field-id form). repr requires a portable FK in the third slot:
-  either a vector `[<db>, <schema>, <table>, <column>]` (resolved against the metadata
-  provider) OR a string column name (cross-stage reference). lib's schema rejects bare
-  numeric ids, but the error is a generic shape mismatch; this detector gives an
-  LLM-actionable explanation pointing at the portable-FK syntax.
+  legacy-MBQL numeric field-id form). On the portable-only surface repr requires a portable FK
+  in the third slot: either a vector `[<db>, <schema>, <table>, <column>]` (resolved against the
+  metadata provider) OR a string column name (cross-stage reference). Such a clause fails
+  downstream anyway, but as a generic shape mismatch; this detector gives an LLM-actionable
+  explanation pointing at the portable-FK syntax instead.
 
   Carried over from the sexp pipeline's
-  `validate/operators.clj/validate-operator-specific!` `field` branch."
+  `validate/operators.clj/validate-operator-specific!` `field` branch. A no-op on surfaces
+  that accept numeric field ids (see [[metabase.models.serialization.resolve/*numeric-ids-allowed?*]])."
   [form]
-  (walk/postwalk
-   (fn [node]
-     (when (and (vector? node)
-                (not (map-entry? node))
-                (= 3 (count node))
-                (= "field" (nth node 0))
-                (map? (nth node 1))
-                (integer? (nth node 2)))
-       (throw (ex-info
-               (tru "`field` clause needs a portable FK in its third slot, not a numeric id. Use a vector `[<database>, <schema>, <table>, <column>]` (resolved against the metadata provider) or a string column-name (for cross-stage references).")
-               {:agent-error? true
-                :error        :numeric-field-id
-                :clause       node})))
-     node)
-   form))
+  (when-not resolve/*numeric-ids-allowed?*
+    (match/match-one form
+      ["field" (_ :guard map?) (_ :guard integer?)]
+      (throw (ex-info
+              (tru "`field` clause needs a portable FK in its third slot, not a numeric id. Use a vector `[<database>, <schema>, <table>, <column>]` (resolved against the metadata provider) or a string column-name (for cross-stage references).")
+              {:agent-error? true
+               :error        :numeric-field-id
+               :clause       &match})))))
 
 ;;; ----- friendly-errors pipeline driver -----------------------------------------------
 
@@ -2693,19 +2854,37 @@
        disambiguated clause.
     4. auto-wire `source-field` on field clauses that reference a foreign table via a single
        unambiguous FK on the source table (implicit-join resolution);
+    4.5. infer `base-type` / `effective-type` on field references in a stage whose source is
+       a saved question / model (`source-card:`), using the card's resolved returned columns.
+       Must run *before* Pass 5: a `source-card` stage's own bare-name field refs need
+       `base-type` before that stage can be mini-resolved as part of a later stage's prefix.
+    4.7. infer `base-type` / `effective-type` on join-alias string field references from the
+       referenced join's own resolved returned columns, and raise an `:agent-error?` for a
+       join-alias ref naming a column its join doesn't return, including a concrete-column ref
+       to another table through a plain table join. The refs in a join's own `fields` get the
+       join's alias first, so they are checked too. Runs before Pass 5 so a stage
+       carrying such a ref can still be mini-resolved as a prefix.
     5. infer `base-type` / `effective-type` on cross-stage field references
        (`[\"field\" {} \"<column-name>\"]` in a non-first stage), by mini-resolving the
-       prefix of stages and reading the returned columns' metadata.
-    5.5. infer `base-type` / `effective-type` on field references in a stage whose source is
-       a saved question / model (`source-card:`), using the card's resolved returned columns.
+       prefix of stages and reading the returned columns' metadata. When the prefix includes
+       a `source-card` stage, this relies on Pass 4.5 having already typed that stage's own
+       field refs - otherwise the prefix fails to resolve/schema-validate and the mini-resolve
+       silently no-ops (BOT-1604).
+    5.7. assert that every string-named cross-stage / source-card field ref resolved to a real
+       column (i.e. Pass 4.5 / 5 stamped its `base-type`). A ref that matched nothing is the
+       LLM naming a column that doesn't exist (often a display label); raise an `:agent-error?`
+       naming it and listing the valid columns, instead of letting it pass through into a
+       schema-invalid, non-runnable query (BOT-1442).
+    Passes 4.5 to 5.7 run over every join's own stages first, innermost first, since a join
+    can't be resolved until its own by-name refs are typed.
 
-  Pass 4, Pass 5, and Pass 5.5 require `mp` (a `MetadataProvider`); they are best-effort
-  no-ops when `mp` can't resolve the relevant pieces (so the subsequent validate/resolve
-  stages can surface the real error with their own, better messages). Hard FK errors from
-  Pass 4 (`:no-fk-path`, `:ambiguous-fk`) are raised as `:agent-error?` ex-info so the tool
-  wrapper can relay them to the LLM. Pass 5 and Pass 5.5 never throw on their own - if a
-  prefix / source-card can't be resolved, they just leave the affected clauses alone and let
-  the schema validator complain.
+  Pass 4, Pass 4.5, Pass 4.7, Pass 5, and Pass 5.7 require `mp` (a `MetadataProvider`); they are
+  best-effort no-ops when `mp` can't resolve the relevant pieces (so the subsequent
+  validate/resolve stages can surface the real error with their own, better messages). Hard FK
+  errors from Pass 4 (`:no-fk-path`, `:ambiguous-fk`) are raised as `:agent-error?` ex-info so
+  the tool wrapper can relay them to the LLM. Pass 4.5 and Pass 5 never throw on their own - if
+  a prefix / source-card can't be resolved, they just leave the affected clauses alone; Pass
+  5.7 then raises the `:agent-error?` only for refs that survived to the end still unresolved.
 
   Note: the database-name normalisation pass (\"Pass 2.5\") that previously lived here was
   removed in `repr-plan.md` step 13, and the top-level `database:` field was removed from
@@ -2735,6 +2914,46 @@
        split-post-agg-filters*
        (resolve-source-field-join-alias* mp content-store)
        (resolve-implicit-joins* mp content-store)
-       (infer-cross-stage-field-types* mp content-store)
-       (infer-source-card-field-types* mp content-store)
+       (infer-field-types* mp content-store)
        friendly-errors*)))
+
+;;; ============================================================
+;;; Post-resolve gate -- expressions the FE expression editor rejects
+;;; ============================================================
+
+(defn assert-editor-accepts-expressions!
+  "Run the FE expression editor's own validation, [[metabase.lib.expression/diagnose-expression]],
+  over every custom column, aggregation, and filter of the resolved `pmbql-query`, throwing a
+  retryable `:agent-error?` on the first clause it rejects. Returns `pmbql-query`.
+
+  Catches shapes that are schema-legal yet broken in the editor: `offset` in a filter, window
+  functions nested inside aggregation functions, cyclic expression references, type-incompatible
+  arguments, standalone constants without `:expression-literals` support.
+
+  Unlike the rest of this namespace this runs after resolve. Call it only on a query that already
+  passed the suppressed-type-check `::lib.schema/query` validation - `diagnose-expression`
+  validates its query argument against that same schema, and its raw validation error would
+  otherwise preempt the friendly message."
+  [pmbql-query]
+  (doseq [stage-idx      (range (lib/stage-count pmbql-query))
+          [mode clauses] [[:expression  (lib/expressions  pmbql-query stage-idx)]
+                          [:aggregation (lib/aggregations pmbql-query stage-idx)]
+                          [:filter      (lib/filters      pmbql-query stage-idx)]]
+          [pos clause]   (map-indexed vector clauses)]
+    (when-let [{:keys [message]} (lib.expression/diagnose-expression
+                                  pmbql-query stage-idx mode clause
+                                  (when (#{:expression :aggregation} mode) pos))]
+      (let [where (case mode
+                    :expression  "custom column (`expressions:`)"
+                    :aggregation "`aggregation:`"
+                    :filter      "`filters:`")]
+        (throw (ex-info
+                (tru "The query builder''s expression editor rejects a {0} clause in stage {1}: {2}. The query would build but could not be visualized or saved - rewrite the offending clause."
+                     where stage-idx message)
+                {:agent-error? true
+                 :error        :expression-editor-rejection
+                 :status-code  400
+                 :stage        stage-idx
+                 :mode         mode
+                 :clause       clause})))))
+  pmbql-query)

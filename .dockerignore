@@ -1,14 +1,13 @@
+.git
 .babel_cache
-target/*
+target
 .circleci
 .cpcache
 .devcontainer
-.git
 .github
 .husky
 .lsp
 .shadow-cljs
-.github
 .vscode
 hooks/*
 test/*
@@ -16,9 +15,15 @@ test_config/*
 test_modules/*
 test_resources/*
 node_modules
+**/node_modules
 **metabase.jar
 
 *.db
 
 Dockerfile
 .dockerignore
+
+.env*
+*.env
+logs/
+codex/

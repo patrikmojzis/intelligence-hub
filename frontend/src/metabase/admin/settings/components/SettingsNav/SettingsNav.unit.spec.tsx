@@ -1,13 +1,9 @@
 import userEvent from "@testing-library/user-event";
-import { Route } from "react-router";
 
 import { setupSettingEndpoint } from "__support__/server-mocks";
+import { createMockSettingsState } from "__support__/state";
 import { renderWithProviders, screen } from "__support__/ui";
-import {
-  createMockLocation,
-  createMockRoutingState,
-  createMockSettingsState,
-} from "metabase/redux/store/mocks";
+import { Route } from "metabase/router";
 import type { TokenFeatures } from "metabase-types/api";
 import {
   createMockSettings,
@@ -20,11 +16,13 @@ import { SettingsNav } from "./SettingsNav";
 
 const setup = async ({
   initialRoute,
+  isAdmin = true,
   isHosted,
   customVizDevModeEnabled,
   tokenFeatures,
 }: {
   initialRoute: string;
+  isAdmin?: boolean;
   isHosted?: boolean;
   customVizDevModeEnabled?: boolean;
   tokenFeatures?: Partial<TokenFeatures>;
@@ -46,16 +44,11 @@ const setup = async ({
     settingValue: versionInfo,
   });
 
-  renderWithProviders(<Route path="*" component={SettingsNav} />, {
+  renderWithProviders(<Route path="*" element={<SettingsNav />} />, {
     withRouter: true,
     initialRoute,
     storeInitialState: {
-      currentUser: createMockUser({ is_superuser: true }),
-      routing: createMockRoutingState({
-        locationBeforeTransitions: createMockLocation({
-          pathname: initialRoute,
-        }),
-      }),
+      currentUser: createMockUser({ is_superuser: isAdmin }),
       settings: createMockSettingsState(settings),
     },
   });
@@ -67,6 +60,23 @@ describe("SettingsNav", () => {
 
     expect(await screen.findByText("General")).toBeInTheDocument();
     expect(await screen.findByText("Authentication")).toBeInTheDocument();
+  });
+
+  it("shows security domains and the Panda Chat settings to admins", async () => {
+    await setup({ initialRoute: "/admin/settings/general" });
+    expect(
+      await screen.findByRole("link", { name: /Domains/ }),
+    ).toHaveAttribute("href", "/admin/settings/domains");
+    expect(screen.getByRole("link", { name: /Panda Chat/ })).toHaveAttribute(
+      "href",
+      "/admin/settings/panda-chat",
+    );
+  });
+
+  it("hides the Panda Chat settings from non-admins", async () => {
+    await setup({ initialRoute: "/admin/settings/general", isAdmin: false });
+    expect(await screen.findByText("General")).toBeInTheDocument();
+    expect(screen.queryByText("Panda Chat")).not.toBeInTheDocument();
   });
 
   it("should hide Remote sync nav item", async () => {
@@ -136,7 +146,7 @@ describe("SettingsNav", () => {
     expect(authNavItem).toHaveAttribute("data-active", "true");
   });
 
-  it("should only show Updates nav item when hosted", async () => {
+  it("should hide the Updates nav item on hosted instances", async () => {
     await setup({ initialRoute: "/admin/settings/general", isHosted: true });
     expect(screen.queryByText("Updates")).not.toBeInTheDocument();
   });

@@ -9,16 +9,18 @@ const setup = () => {
   const handleModalClose = jest.fn();
   const onSuccess = jest.fn();
 
-  const view = renderWithProviders(
-    <PurchaseAdvancedTransforms
-      handleModalClose={handleModalClose}
-      addOn={mockAdvancedTransformsCloudAddOn}
-      freeUnitsIncluded
-      onSuccess={onSuccess}
-    />,
+  renderWithProviders(
+    <div data-testid="purchase">
+      <PurchaseAdvancedTransforms
+        handleModalClose={handleModalClose}
+        addOn={mockAdvancedTransformsCloudAddOn}
+        freeUnitsIncluded
+        onSuccess={onSuccess}
+      />
+    </div>,
   );
 
-  return { ...view, handleModalClose, onSuccess };
+  return { handleModalClose, onSuccess };
 };
 
 describe("PurchaseAdvancedTransforms", () => {
@@ -28,9 +30,9 @@ describe("PurchaseAdvancedTransforms", () => {
       200,
     );
 
-    const { container, handleModalClose, onSuccess } = setup();
+    const { handleModalClose, onSuccess } = setup();
 
-    expect(container).toBeEmptyDOMElement();
+    expect(screen.getByTestId("purchase")).toBeEmptyDOMElement();
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
     expect(
       fetchMock.callHistory.called(

@@ -10,11 +10,11 @@
    as a recipient when set, but only if `security-center-email-recipients`
    targets the admin group (i.e. \"Send to all instance admins\" is on)."
   (:require
+   [metabase-enterprise.security-center.db :as security-center.db]
    [metabase-enterprise.security-center.settings :as settings]
    [metabase.analytics.core :as analytics]
    [metabase.channel.settings :as channel.settings]
    [metabase.events.core :as events]
-   [metabase.models.interface :as mi]
    [metabase.notification.core :as notification]
    [metabase.permissions.core :as perms]
    [metabase.settings.core :as setting]
@@ -36,7 +36,7 @@
   {:channel_type :channel/email
    :details      {:type           "email/handlebars-resource"
                   :subject        "[{{payload.custom.severity_label}}] Security Advisory: {{payload.event_info.object.title}}"
-                  :path           "metabase/channel/email/security_advisory.hbs"
+                  :path           "security_advisory"
                   :recipient-type "bcc"}})
 
 (defn- sends-to-all-admins?
@@ -159,17 +159,14 @@
   ([advisory triggered-from]
    (log/infof "Sending notification for advisory %s (severity=%s, status=%s)"
               (:advisory_id advisory) (name (:severity advisory)) (name (:match_status advisory)))
-   ;; Publish event for audit log
-   (events/publish-event! :event/security-advisory-match
-                          (advisory-event-info advisory))
+   (events/publish-event! :event/security-advisory-match {:object advisory})
    ;; Send email + Slack via notification pipeline
    ;; sync, so failure doesn't set last_notified_at
    (let [notif (build-notification advisory (saved-config))]
      (try
        (notification/send-notification! notif :notification/sync? true)
        (track-notification-sent! notif triggered-from "success")
-       (t2/update! :model/SecurityAdvisory (:id advisory)
-                   {:last_notified_at (mi/now)})
+       (security-center.db/record-advisory-notification! (:id advisory))
        (catch Exception e
          (track-notification-sent! notif triggered-from "failure")
          (throw e))))))

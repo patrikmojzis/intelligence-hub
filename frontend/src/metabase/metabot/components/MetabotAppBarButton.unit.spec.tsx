@@ -1,16 +1,13 @@
 import fetchMock from "fetch-mock";
-import { Route } from "react-router";
 
 import { setupEnterprisePlugins } from "__support__/enterprise";
 import { mockSettings } from "__support__/settings";
+import { createMockState } from "__support__/state";
 import { renderWithProviders, screen } from "__support__/ui";
-import {
-  createMockLocation,
-  createMockRoutingState,
-  createMockState,
-} from "metabase/redux/store/mocks";
+import { Route } from "metabase/router";
 import type { UserMetabotPermissions } from "metabase-types/api";
 import { createMockUserMetabotPermissions } from "metabase-types/api/mocks";
+
 import { MetabotProvider } from "../context";
 
 import { MetabotAppBarButton } from "./MetabotAppBarButton";
@@ -43,19 +40,13 @@ function setup({
     </MetabotProvider>
   );
 
-  renderWithProviders(
-    <Route path="*" component={TestComponent} />,
-    {
-      withRouter: true,
-      initialRoute: pathname,
-      storeInitialState: createMockState({
-        settings,
-        routing: createMockRoutingState({
-          locationBeforeTransitions: createMockLocation({ pathname }),
-        }),
-      }),
-    },
-  );
+  renderWithProviders(<Route path="*" element={<TestComponent />} />, {
+    withRouter: true,
+    initialRoute: pathname,
+    storeInitialState: createMockState({
+      settings,
+    }),
+  });
 }
 
 describe("MetabotAppBarButton", () => {

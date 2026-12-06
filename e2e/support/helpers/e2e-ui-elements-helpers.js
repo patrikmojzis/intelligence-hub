@@ -31,7 +31,7 @@ export function menu() {
 }
 
 export function modal(options = {}) {
-  return cy.get(".mb-mantine-Modal-content[role='dialog']", options);
+  return cy.get("[role='dialog'][aria-modal='true']", options);
 }
 
 export function tooltip() {
@@ -48,10 +48,6 @@ export function miniPicker() {
 
 export function miniPickerBrowseAll() {
   return miniPicker().findByText("Browse all");
-}
-
-export function miniPickerOurAnalytics() {
-  return miniPicker().findByText("Our analytics");
 }
 
 export function miniPickerHeader() {
@@ -330,14 +326,6 @@ export const undo = () => {
 
 export const getDraggableElements = () => {
   return cy.findAllByTestId(/draggable-item/);
-};
-
-export const moveColumnDown = (column, distance) => {
-  column
-    .trigger("mousedown", 0, 0, { force: true })
-    .trigger("mousemove", 5, 5, { force: true })
-    .trigger("mousemove", 0, distance * 50, { force: true })
-    .trigger("mouseup", 0, distance * 50, { force: true });
 };
 
 /**

@@ -7,6 +7,7 @@
    [metabase-enterprise.dependencies.test-util :as deps.test]
    [metabase.graph.core :as graph]
    [metabase.lib.core :as lib]
+   [metabase.lib.metadata :as lib.metadata]
    [metabase.queries.models.card :as card]
    [metabase.test :as mt]
    [toucan2.core :as t2]))
@@ -45,7 +46,7 @@
                              {:source-table (str "card__" (:id inner-card))})
    :visualization_settings {}})
 
-(deftest ^:sequential card-deps-maintenance-test-1-new-card
+(deftest ^:synchronized card-deps-maintenance-test-1-new-card
   (testing "upstream deps of a card are updated correctly"
     (mt/dataset test-data
       (mt/with-temp [:model/User user {:email "me@wherever.com"}]
@@ -85,7 +86,7 @@
                   (is (=? #{(depends-on-> :card (:id card1) :table (mt/id :products))}
                           (upstream-of :card (:id card1)))))))))))))
 
-(deftest ^:sequential card-deps-graph-test-1-mbql-card-chain
+(deftest ^:synchronized card-deps-graph-test-1-mbql-card-chain
   (testing "deps graph is connected properly for a chain of MBQL cards"
     (mt/dataset test-data
       (mt/with-temp [:model/User user {:email "me@wherever.com"}]
@@ -123,7 +124,7 @@
                                lib/->legacy-MBQL)
    :visualization_settings {}})
 
-(deftest ^:sequential card-deps-graph-test-2-native-card-chain
+(deftest ^:synchronized card-deps-graph-test-2-native-card-chain
   (testing "deps graph is connected properly for a chain of native cards"
     (mt/dataset test-data
       (mt/with-temp [:model/User user {:email "me@wherever.com"}]
@@ -154,7 +155,7 @@
                                        deps.graph/transitive-dependents
                                        :card))))))))))))
 
-(deftest ^:sequential card-deps-graph-metric-test
+(deftest ^:synchronized card-deps-graph-metric-test
   (testing "deps graph is connected properly for a question using a metric"
     (mt/dataset test-data
       (mt/with-temp [:model/User user {:email "me@wherever.com"}]
@@ -202,7 +203,7 @@
         (mt/with-premium-features #{}
           (mt/with-temp [:model/Transform transform]
             (mt/with-premium-features #{:dependencies}
-              (t2/update! :model/Transform (:id transform) {:source {:type "query" :query (mt/mbql-query products)}}))
+              (t2/update! :model/Transform :id (:id transform) {:source {:type :query :query (lib/query (mt/metadata-provider) (lib.metadata/table (mt/metadata-provider) (mt/id :products)))}}))
             (is (t2/exists? :model/DependencyStatus :entity_type :transform :entity_id (:id transform) :stale true)))))
       (testing "snippets create"
         (mt/with-premium-features #{:dependencies}
@@ -212,7 +213,7 @@
         (mt/with-premium-features #{}
           (mt/with-temp [:model/NativeQuerySnippet snippet]
             (mt/with-premium-features #{:dependencies}
-              (t2/update! :model/NativeQuerySnippet (:id snippet) {:content "new content"}))
+              (t2/update! :model/NativeQuerySnippet :id (:id snippet) {:content "new content"}))
             (is (t2/exists? :model/DependencyStatus :entity_type :snippet :entity_id (:id snippet) :stale true))))))))
 
 (deftest dependency-status-marked-stale-on-card-create-test
@@ -238,21 +239,13 @@
                 (is (= #{[:card id2] [:card id1] [:table (mt/id :orders)]}
                        (set deps)))))
             (testing "with filter excluding card1, omits card1 and its dependencies"
-              (let [filter-fn (fn [entity-type-field entity-id-field]
-                                [:and
-                                 [:= entity-type-field "card"]
-                                 [:in entity-id-field [id2 id3]]])
-                    graph (deps.graph/filtered-graph-dependencies filter-fn)
+              (let [graph (deps.graph/filtered-graph-dependencies {:entity-type :card :ids [id2 id3]})
                     deps (graph/transitive graph [[:card id3]])]
                 (is (= #{[:card id2]}
                        (set deps))
                     "Should only include card2, not card1 or table")))
             (testing "with filter excluding card2, breaks the chain"
-              (let [filter-fn (fn [entity-type-field entity-id-field]
-                                [:and
-                                 [:= entity-type-field "card"]
-                                 [:in entity-id-field [id1 id3]]])
-                    graph (deps.graph/filtered-graph-dependencies filter-fn)
+              (let [graph (deps.graph/filtered-graph-dependencies {:entity-type :card :ids [id1 id3]})
                     deps (graph/transitive graph [[:card id3]])]
                 (is (= #{}
                        (set deps))
@@ -273,21 +266,13 @@
                 (is (= #{[:card id2] [:card id3]}
                        (set deps)))))
             (testing "with filter excluding card3, omits card3"
-              (let [filter-fn (fn [entity-type-field entity-id-field]
-                                [:and
-                                 [:= entity-type-field "card"]
-                                 [:in entity-id-field [id1 id2]]])
-                    graph (deps.graph/filtered-graph-dependents filter-fn)
+              (let [graph (deps.graph/filtered-graph-dependents {:entity-type :card :ids [id1 id2]})
                     deps (graph/transitive graph [[:card id1]])]
                 (is (= #{[:card id2]}
                        (set deps))
                     "Should only include card2, not card3")))
             (testing "with filter excluding card2, breaks the chain"
-              (let [filter-fn (fn [entity-type-field entity-id-field]
-                                [:and
-                                 [:= entity-type-field "card"]
-                                 [:in entity-id-field [id1 id3]]])
-                    graph (deps.graph/filtered-graph-dependents filter-fn)
+              (let [graph (deps.graph/filtered-graph-dependents {:entity-type :card :ids [id1 id3]})
                     deps (graph/transitive graph [[:card id1]])]
                 (is (= #{}
                        (set deps))
@@ -350,3 +335,16 @@
                              :to_entity_type :table
                              :to_entity_id (:id table2)))
               "Should have exactly one dependency to table2"))))))
+
+(deftest replace-dependencies!-rejects-non-integer-ids-test
+  (testing "a non-integer to-entity-id is rejected before it is inserted"
+    (is (thrown-with-msg?
+         clojure.lang.ExceptionInfo #"must be a positive integer"
+         (deps.graph/replace-dependencies! "document" 1 {"card" #{{:raw "x"}}}))))
+  (testing "legitimate integer ids are accepted and inserted"
+    (mt/with-temp [:model/Card card {}]
+      (mt/with-model-cleanup [:model/Dependency]
+        (deps.graph/replace-dependencies! "card" (:id card) {"card" #{(:id card)}})
+        (is (pos? (t2/count :model/Dependency
+                            :from_entity_type "card"
+                            :from_entity_id (:id card))))))))

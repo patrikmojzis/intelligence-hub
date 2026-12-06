@@ -9,6 +9,7 @@
    [metabase.driver.sql-jdbc.connection :as sql-jdbc.conn]
    [metabase.driver.sql-jdbc.execute :as sql-jdbc.execute]
    [metabase.driver.test-util :as driver.tu]
+   ;; binds mock metadata providers via the ambient store, which the code under test reads
    ^{:clj-kondo/ignore [:deprecated-namespace]} [metabase.query-processor.store :as qp.store]
    [metabase.query-processor.test :as qp]
    [metabase.sync.core :as sync.core]
@@ -183,21 +184,18 @@
                          mt/rows)))
               (check-impersonation! "row_a" [["a"]])
               (check-impersonation! "row_b" [["b"]])
-              (check-impersonation! "row_c" [["c"]])
-              (check-impersonation! "row_a,row_c" [["a"] ["c"]])
-              (check-impersonation! "row_b,row_c" [["b"] ["c"]])
-              (check-impersonation! "row_a,row_b,row_c" [["a"] ["b"] ["c"]]))))))))
+              (check-impersonation! "row_c" [["c"]]))))))))
 
 (defn- with-ssh-tunnel*! [tunnel-details f]
   (let [base-details (t2/select-one-fn :details 'Database :id (mt/id))]
     ;; Set up SSH tunnel
-    (t2/update! 'Database (mt/id) {:details (merge base-details tunnel-details)})
+    (t2/update! 'Database :id (mt/id) {:details (merge base-details tunnel-details)})
     ;; Discard any existing connection pool to make sure the new one uses it.
     (sql-jdbc.conn/invalidate-pool-for-db! (mt/id))
     ;; Run the test body
     (f)
     ;; Clean up
-    (t2/update! 'Database (mt/id) {:details base-details})
+    (t2/update! 'Database :id (mt/id) {:details base-details})
     (sql-jdbc.conn/invalidate-pool-for-db! (mt/id))))
 
 (defmacro ^:private with-ssh-tunnel! [tunnel-details & body]

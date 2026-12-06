@@ -1,4 +1,4 @@
-import { renderWithProviders } from "__support__/ui";
+import { renderWithProviders, screen } from "__support__/ui";
 import type { MetabotUsageResponse } from "metabase-enterprise/api";
 
 import type { MetabaseManagedAiPricing } from "../../useMetabaseManagedAiPricing";
@@ -30,20 +30,26 @@ function createUsage(
 }
 
 describe("MetabaseAIProviderSetup", () => {
-  it("renders no removed managed service setup UI", () => {
-    const { container } = renderWithProviders(<MetabaseAIProviderSetup />);
+  it("hides managed service setup", () => {
+    renderWithProviders(
+      <div data-testid="provider-setup">
+        <MetabaseAIProviderSetup />
+      </div>,
+    );
 
-    expect(container).toBeEmptyDOMElement();
+    expect(screen.getByTestId("provider-setup")).toBeEmptyDOMElement();
   });
 });
 
 describe("MetabasePricingText", () => {
   it("renders no managed service pricing UI", () => {
-    const { container } = renderWithProviders(
-      <MetabasePricingText pricing={{ ...PRICING, freeUnits: "1M" }} />,
+    renderWithProviders(
+      <div data-testid="provider-pricing">
+        <MetabasePricingText pricing={{ ...PRICING, freeUnits: "1M" }} />
+      </div>,
     );
 
-    expect(container).toBeEmptyDOMElement();
+    expect(screen.getByTestId("provider-pricing")).toBeEmptyDOMElement();
   });
 });
 

@@ -32,7 +32,7 @@
                 :database (mt/id)}
         transform-def {:name (str "E2E Transform Test " table-name)
                        :source_database_id (mt/id)
-                       :source {:type "python"
+                       :source {:type :python
                                 :source-tables source-tables
                                 :body transform-code}
                        :target target}]
@@ -191,7 +191,6 @@
        :rows rows
        :metadata metadata})))
 
-#_:clj-kondo/ignore
 (defmacro with-test-table
   [[table-id table-name] [schema data] & body]
   `(let [table-name# (if (= :redshift driver/*driver*)

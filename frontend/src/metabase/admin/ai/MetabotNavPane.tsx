@@ -4,7 +4,7 @@ import {
   AdminNavItem,
   AdminNavWrapper,
 } from "metabase/admin/components/AdminNav";
-import { useSetting } from "metabase/common/hooks";
+import { useSetting } from "metabase/settings";
 import { Flex } from "metabase/ui";
 
 export function MetabotNavPane() {

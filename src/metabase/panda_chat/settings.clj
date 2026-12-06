@@ -5,9 +5,7 @@
    [metabase.settings.core :as setting :refer [defsetting]]
    [metabase.system.core :as system]
    [metabase.util.encryption :as encryption]
-   [metabase.util.i18n :refer [deferred-tru]])
-  (:import
-   (java.net URI)))
+   [metabase.util.i18n :refer [deferred-tru]]))
 
 (def default-service-url "https://chat.salespanda.app")
 
@@ -59,23 +57,11 @@
   (str "urn:metabase:" (system/site-uuid)))
 
 (defn normalize-service-url
-  "Validate and normalize a service URL to one exact HTTPS origin."
+  "Only the trusted Panda Chat origin may serve code or receive signed identities."
   [value]
-  (try
-    (let [uri  (URI. (str/trim (or value "")))
-          path (.getRawPath uri)]
-      (when-not (and (= "https" (some-> (.getScheme uri) str/lower-case))
-                     (not (str/blank? (.getHost uri)))
-                     (nil? (.getRawUserInfo uri))
-                     (nil? (.getRawQuery uri))
-                     (nil? (.getRawFragment uri))
-                     (or (str/blank? path) (= "/" path)))
-        (throw (ex-info "Panda Chat service URL must be an exact HTTPS origin." {:status-code 400})))
-      (str (URI. "https" nil (.getHost uri) (.getPort uri) nil nil nil)))
-    (catch clojure.lang.ExceptionInfo e
-      (throw e))
-    (catch Throwable _
-      (throw (ex-info "Panda Chat service URL must be an exact HTTPS origin." {:status-code 400})))))
+  (when-not (#{default-service-url (str default-service-url "/")} (str/trim (or value "")))
+    (throw (ex-info "Panda Chat requires https://chat.salespanda.app." {:status-code 400})))
+  default-service-url)
 
 (defn configuration-valid?
   "Whether the saved configuration can safely issue authenticated widget sessions."
@@ -95,10 +81,10 @@
          (catch Throwable _ false))))
 
 (defn csp-origin
-  "Return the exact saved widget origin when the configuration is complete, even if disabled."
+  "Trust the widget origin only while the integration is active and complete."
   []
-  (when (configuration-valid?)
-    (normalize-service-url (panda-chat-service-url))))
+  (when (and (panda-chat-enabled) (configuration-valid?))
+    default-service-url))
 
 (defn public-configuration
   "Admin-safe configuration. The signing secret is never returned."

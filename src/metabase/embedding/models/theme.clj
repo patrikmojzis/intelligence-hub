@@ -1,6 +1,7 @@
 (ns metabase.embedding.models.theme
   "Model for embedding themes for use in the embedding theme editor."
   (:require
+   [metabase.embedding.schema :as embedding.schema]
    [metabase.models.interface :as mi]
    [metabase.models.serialization :as serdes]
    [methodical.core :as methodical]
@@ -18,20 +19,16 @@
 ;;;; transforms
 
 (t2/deftransforms :model/EmbeddingTheme
-  {:settings mi/transform-json})
+  {:settings mi/transform-json-no-keywordization})
 
 ;;;; serialization
 
-(defmethod serdes/hash-fields :model/EmbeddingTheme
-  [_embedding-theme]
-  [:name :created_at])
-
 (defmethod serdes/make-spec "EmbeddingTheme"
   [_model-name _opts]
-  {:copy      [:entity_id :name :settings]
-   :skip      []
-   :transform {:created_at (serdes/date)
-               :updated_at (serdes/date)}})
+  {:schema    ::embedding.schema/external-embedding-theme
+   :copy      [:entity_id :name :settings]
+   ;; is_default means the theme is a default theme for this instance.
+   :skip      [:is_default]})
 
 (defmethod serdes/storage-path "EmbeddingTheme"
   [entity _ctx]

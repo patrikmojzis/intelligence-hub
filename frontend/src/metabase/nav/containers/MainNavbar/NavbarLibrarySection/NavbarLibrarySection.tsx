@@ -10,13 +10,13 @@ import {
 } from "metabase/common/collections/utils";
 import { CollapseSection } from "metabase/common/components/CollapseSection";
 import { Tree } from "metabase/common/components/tree";
-import { useUserSetting } from "metabase/common/hooks";
 import {
   SidebarHeading,
   SidebarSection,
 } from "metabase/nav/containers/MainNavbar/MainNavbar.styled";
 import { SidebarCollectionLink } from "metabase/nav/containers/MainNavbar/SidebarItems";
 import { PLUGIN_REMOTE_SYNC } from "metabase/plugins";
+import { useUserSetting } from "metabase/settings";
 import type { Collection, CollectionType } from "metabase-types/api";
 
 type LibraryCollectionSectionProps = {
@@ -72,7 +72,7 @@ function buildSectionTree(
     icon: getCollectionIcon({
       type: sectionType,
       is_library_root: true,
-    } as Collection),
+    }),
     children,
     nonNavigable: true,
     type: sectionType,
@@ -82,7 +82,7 @@ function buildSectionTree(
     can_write: false,
     can_restore: false,
     can_delete: false,
-  } as CollectionTreeItem;
+  };
 }
 
 export function NavbarLibrarySection({

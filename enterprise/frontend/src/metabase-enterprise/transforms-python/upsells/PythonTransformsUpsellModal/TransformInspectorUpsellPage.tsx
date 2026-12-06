@@ -1,9 +1,3 @@
-type TransformInspectorUpsellPageProps = {
-  params: { transformId: string };
-};
-
-export function TransformInspectorUpsellPage(
-  _props: TransformInspectorUpsellPageProps,
-) {
+export function TransformInspectorUpsellPage() {
   return null;
 }

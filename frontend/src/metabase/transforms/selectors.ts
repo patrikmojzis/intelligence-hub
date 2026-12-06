@@ -1,11 +1,8 @@
 import { createSelector } from "@reduxjs/toolkit";
 
+import { getUser, getUserIsAdmin } from "metabase/current-user";
 import type { State } from "metabase/redux/store";
-import {
-  getIsHosted,
-  getTokenFeature,
-} from "metabase/selectors/settings";
-import { getUser, getUserIsAdmin } from "metabase/selectors/user";
+import { getSetting, getTokenFeature } from "metabase/settings";
 
 export const canAccessTransforms = (state: State): boolean => {
   if (getUserIsAdmin(state)) {
@@ -16,7 +13,7 @@ export const canAccessTransforms = (state: State): boolean => {
 };
 
 export const getShouldShowTransformsUpsell = createSelector(
-  getIsHosted,
+  (state: State) => getSetting(state, "is-hosted?"),
   (state: State) => getTokenFeature(state, "transforms-basic"),
   (isHosted, hasTransformsFeature) => isHosted && !hasTransformsFeature,
 );

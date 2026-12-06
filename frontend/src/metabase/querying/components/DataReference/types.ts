@@ -2,9 +2,7 @@ import type {
   CardId,
   ConcreteTableId,
   DatabaseId,
-  FieldId,
   SchemaName,
-  VirtualTableId,
 } from "metabase-types/api";
 
 import { DatabasePane } from "./DatabasePane";
@@ -26,10 +24,14 @@ export type DataReferencePaneProps<TItem = unknown> = {
   onClose?: () => void;
   onBack?: () => void;
   onItemClick: OnItemClick;
+  // The database the current query targets, used by the Library pane to list
+  // its tables first. Not part of the navigation stack.
+  queryDatabaseId?: DatabaseId;
 } & TItem;
 
 export type DataReferenceItem =
   | DataReferenceDatabaseItem
+  | DataReferenceLibraryItem
   | DataReferenceSchemaItem
   | DataReferenceTableItem
   | DataReferenceQuestionItem
@@ -38,6 +40,10 @@ export type DataReferenceItem =
 export type DataReferenceDatabaseItem = {
   type: "database";
   id: DatabaseId;
+};
+
+export type DataReferenceLibraryItem = {
+  type: "library";
 };
 
 export type DataReferenceSchemaItem = {
@@ -56,9 +62,20 @@ export type DataReferenceQuestionItem = {
   id: CardId;
 };
 
-export type UniqueFieldId = `${VirtualTableId}:${string}`;
-
-export type DataReferenceFieldItem = {
+export type DataReferenceTableFieldItem = {
   type: "field";
-  id: FieldId | UniqueFieldId;
+  kind: "table";
+  tableId: ConcreteTableId;
+  columnIndex: number;
 };
+
+export type DataReferenceCardFieldItem = {
+  type: "field";
+  kind: "card";
+  cardId: CardId;
+  columnIndex: number;
+};
+
+export type DataReferenceFieldItem =
+  | DataReferenceTableFieldItem
+  | DataReferenceCardFieldItem;

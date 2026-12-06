@@ -1,18 +1,24 @@
-import { Route } from "react-router";
+import { Route } from "metabase/router";
 
-import { NewPythonTransformPage } from "metabase/transforms/pages/NewTransformPage";
+const pythonLibraryEditorPage = () =>
+  import(
+    /* webpackChunkName: "transforms-python" */ "./pages/PythonLibraryEditorPage"
+  ).then(({ PythonLibraryEditorPage }) => ({
+    Component: PythonLibraryEditorPage,
+  }));
 
-import { PythonLibraryEditorPage } from "./pages/PythonLibraryEditorPage";
+const newPythonTransformPage = () =>
+  import(
+    /* webpackChunkName: "transforms-python" */ "metabase/transforms/pages/NewTransformPage"
+  ).then(({ NewPythonTransformPage }) => ({
+    Component: NewPythonTransformPage,
+  }));
 
 export function getPythonTransformsRoutes() {
   return (
     <>
-      <Route path="library/:path" component={PythonLibraryEditorPage} />
-      <Route path="new/python" component={NewPythonTransformPage} />
+      <Route path="library/:path" lazy={pythonLibraryEditorPage} />
+      <Route path="new/python" lazy={newPythonTransformPage} />
     </>
   );
-}
-
-export function getPythonUpsellRoutes() {
-  return null;
 }

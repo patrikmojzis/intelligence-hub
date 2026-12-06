@@ -21,14 +21,16 @@ const SESSION: PandaChatSession = {
   expiresAt: 1234,
 };
 
-function createWidget(auth: "authenticated" | "error" = "authenticated") {
+function createWidget(
+  auth: "authenticated" | "error" = "authenticated",
+): jest.Mocked<PandaChatWidget> {
   return {
     init: jest
       .fn()
       .mockResolvedValue({ lifecycle: "ready", auth: "anonymous" }),
     signIn: jest.fn().mockResolvedValue({ lifecycle: "ready", auth }),
     destroy: jest.fn(),
-  } as jest.Mocked<PandaChatWidget>;
+  };
 }
 
 describe("Panda Chat widget manager", () => {
@@ -82,6 +84,53 @@ describe("Panda Chat widget manager", () => {
     await expect(refreshPandaChatWidget(widget!, SESSION)).resolves.toBe(false);
     expect(widget?.destroy).toHaveBeenCalledTimes(1);
   });
+
+  it("loads the trusted script without sharing the style nonce", async () => {
+    delete window.PandaChatWidget;
+    const activation = activatePandaChatWidget(SESSION);
+    const script = document.querySelector<HTMLScriptElement>(
+      "#intelligence-hub-panda-chat-loader",
+    );
+    expect(script?.src).toBe(
+      "https://chat.salespanda.app/vendor/panda-chat-widget-loader.js",
+    );
+    expect(script?.hasAttribute("nonce")).toBe(false);
+    script?.dispatchEvent(new Event("error"));
+    await expect(activation).rejects.toThrow(
+      "Panda Chat loader failed to load",
+    );
+  });
+
+  it("rejects a foreign script origin even if the widget has loaded", async () => {
+    await expect(
+      activatePandaChatWidget({
+        ...SESSION,
+        baseUrl: "https://chat.salespanda.app.example.org",
+      }),
+    ).rejects.toThrow("Untrusted Panda Chat origin");
+    expect(createdWidgets).toHaveLength(0);
+  });
+
+  it.each([
+    { baseUrl: "https://example.org" },
+    { publicKey: "rotated-key" },
+    { issuer: "urn:metabase:other-site" },
+  ])(
+    "does not forward refresh tokens to a stale widget after a config change (%j)",
+    async (change) => {
+      const widget = await activatePandaChatWidget(SESSION);
+      expect(widget).not.toBeNull();
+      await expect(
+        refreshPandaChatWidget(widget!, {
+          ...SESSION,
+          ...change,
+          identityToken: "new.jwt.token",
+        }),
+      ).resolves.toBe(false);
+      expect(widget?.signIn).toHaveBeenCalledTimes(1);
+      expect(widget?.destroy).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("uses a launcher-free authenticated instance for connection tests", async () => {
     const liveWidget = await activatePandaChatWidget(SESSION);

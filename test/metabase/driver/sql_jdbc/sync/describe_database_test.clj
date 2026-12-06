@@ -13,6 +13,7 @@
    [metabase.driver.sql-jdbc.sync.describe-database :as sql-jdbc.describe-database]
    [metabase.driver.sql-jdbc.sync.interface :as sql-jdbc.sync.interface]
    [metabase.driver.util :as driver.u]
+   ;; binds mock metadata providers via the ambient store, which the code under test reads
    ^{:clj-kondo/ignore [:deprecated-namespace]} [metabase.query-processor.store :as qp.store]
    [metabase.query-processor.test :as qp]
    [metabase.sync.core :as sync]
@@ -36,11 +37,12 @@
 
 (deftest ^:parallel simple-select-probe-query-test-2
   ;; this is mostly a sanity check against some of our known drivers so ok to hardcode driver names.
-  #_{:clj-kondo/ignore [:metabase/disallow-hardcoded-driver-names-in-tests]}
   (testing "real drivers produce correct query"
     (are [driver] (= ["SELECT TRUE AS \"_\" FROM \"schema\".\"wow\" WHERE 1 <> 1 LIMIT 0"]
                      (sql-jdbc.describe-database/simple-select-probe-query driver "schema" "wow"))
       :h2
+      ;; [kondo-keep] suppresses a warning :redundant-ignore can't see; --audit rechecks
+      #_{:clj-kondo/ignore [:metabase/disallow-hardcoded-driver-names-in-tests]}
       :postgres)))
 
 (deftest ^:parallel simple-select-probe-query-test-3
@@ -240,7 +242,7 @@
                        (get-method sql-jdbc.sync.interface/have-select-privilege? %))]
       (mt/test-drivers (mt/normal-driver-select {:+parent :sql-jdbc
                                                  :+fns [default-have-select-privilege?]})
-        (let [{schema :schema, table-name :name} (t2/select-one :model/Table (mt/id :checkins))]
+        (let [{schema :schema, table-name :name} (t2/select-one :model/Table :id (mt/id :checkins))]
           (qp.store/with-metadata-provider (mt/id)
             (testing (sql-jdbc.describe-database/simple-select-probe-query driver/*driver* schema table-name)
               (doseq [auto-commit [true false]]
@@ -262,8 +264,9 @@
                                  driver/*driver* conn schema table-name))))))))))))))
 
 ;;; TODO: fix and change this to test on (mt/sql-jdbc-drivers)
-#_{:clj-kondo/ignore [:metabase/disallow-hardcoded-driver-names-in-tests]}
 (deftest sync-table-with-backslash-test
+  ;; [kondo-keep] suppresses a warning :redundant-ignore can't see; --audit rechecks
+  #_{:clj-kondo/ignore [:metabase/disallow-hardcoded-driver-names-in-tests]}
   (mt/test-drivers #{:postgres}
     (testing "table with backslash in name, PKs, FKS are correctly synced"
       (mt/with-temp-test-data [["human\\race"
@@ -305,7 +308,7 @@
 
 (defn- run-retry-have-select-privilege!
   [probe-errors query-canceled probe-error-fn]
-  (let [{schema :schema, table-name :name} (t2/select-one :model/Table (mt/id :checkins))]
+  (let [{schema :schema, table-name :name} (t2/select-one :model/Table :id (mt/id :checkins))]
     (sql-jdbc.execute/do-with-connection-with-options
      driver/*driver* (mt/db) nil
      (fn [^Connection conn]

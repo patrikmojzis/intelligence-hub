@@ -24,8 +24,8 @@ export const MigrationError = ({
   return (
     <>
       <MigrationCard>
-        <Flex gap="md">
-          <LargeIconContainer color={color("error")}>
+        <Flex gap="lg">
+          <LargeIconContainer color={color("feedback-negative")}>
             <Icon size="1.5rem" name="warning" />
           </LargeIconContainer>
           <Box>

@@ -4,15 +4,15 @@ import _ from "underscore";
 
 import CS from "metabase/css/core/index.css";
 import { Stack, Tabs } from "metabase/ui";
-import { updateSeriesColor } from "metabase/visualizations/lib/series";
 import {
+  SERIES_SETTING_KEY,
+  type Widget,
   getComputedSettings,
+  getSettingDefinitionsForColumn,
   getSettingsWidgets,
-} from "metabase/visualizations/lib/settings";
-import { getSettingDefinitionsForColumn } from "metabase/visualizations/lib/settings/column";
-import { keyForSingleSeries } from "metabase/visualizations/lib/settings/series";
-import { SERIES_SETTING_KEY } from "metabase/visualizations/shared/settings/series";
-import type { Widget } from "metabase/visualizations/types";
+  keyForSingleSeries,
+  updateSeriesColor,
+} from "metabase/viz-core";
 import { getColumnKey } from "metabase-lib/v1/queries/utils/column-key";
 import type { DatasetColumn } from "metabase-types/api";
 
@@ -176,9 +176,11 @@ export const BaseChartSettings = ({
   }, []);
 
   const handleChangeSeriesColor = useCallback(
-    (seriesKey: string, color: string) => {
+    (seriesKey: string, hexValue: string, colorName?: string) => {
       if (chartSettings) {
-        onChange?.(updateSeriesColor(chartSettings, seriesKey, color));
+        onChange?.(
+          updateSeriesColor(chartSettings, seriesKey, hexValue, colorName),
+        );
       }
     },
     [chartSettings, onChange],
@@ -228,6 +230,7 @@ export const BaseChartSettings = ({
         </ChartSettingsListContainer>
       </Stack>
       <ChartSettingsWidgetPopover
+        // Unjustified type cast. FIXME
         anchor={popoverRef as HTMLElement}
         widgets={[styleWidget, formattingWidget].filter(
           (widget): widget is Widget => !!widget,

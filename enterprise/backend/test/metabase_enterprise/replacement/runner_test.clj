@@ -205,7 +205,6 @@
                                    (start-run! [_])
                                    (succeed-run! [_])
                                    (fail-run! [_ _]))]
-                #_{:clj-kondo/ignore [:unresolved-var]}
                 (replacement.runner/run-swap-source! [:card old-id] [:card new-id] progress)
                 (testing "child card's source-card is updated to new model"
                   (is (= new-id (get-in (t2/select-one-fn :dataset_query :model/Card :id child-id)
@@ -267,7 +266,7 @@
                                             [:stages 0 :source-card]))))))))))))))
 
 (deftest copy-model-metadata-overrides!-test
-  (testing "copies user-edited metadata from model result_metadata to Field and FieldUserSettings"
+  (testing "copies user-edited metadata from model result_metadata as user settings"
     (mt/with-temp [:model/Table {table-id :id} {:name   "transform_output"
                                                 :db_id  (mt/id)
                                                 :active true}
@@ -300,7 +299,7 @@
                                              :base_type     "type/DateTimeWithLocalTZ"}])}
                      :where  [:= :id card-id]})
       (#'replacement.runner/copy-model-metadata-overrides! card-id table-id)
-      (testing "Field records are updated with overrides from model metadata"
+      (testing "Field rows show copied metadata"
         (let [field-1 (t2/select-one :model/Field :id field-1-id)
               field-2 (t2/select-one :model/Field :id field-2-id)]
           (is (= "Order Total" (:display_name field-1)))

@@ -1,14 +1,20 @@
 (ns metabase.users-rest.api-test
   "Tests for /api/user endpoints."
   (:require
+   [clojure.string :as str]
    [clojure.test :refer :all]
+   [java-time.api :as t]
    [metabase.api.response :as api.response]
+   [metabase.auth-identity.core :as auth-identity]
    [metabase.collections.models.collection :as collection]
    [metabase.config.core :as config]
    [metabase.models.interface :as mi]
+   [metabase.notification.test-util :as notification.tu]
    [metabase.permissions.core :as perms]
    [metabase.permissions.models.permissions-group :as perms-group]
    [metabase.permissions.util :as perms-util]
+   [metabase.session.models.session :as session]
+   [metabase.sso.ldap-test-util :as ldap.test]
    [metabase.test :as mt]
    [metabase.test.fixtures :as fixtures]
    [metabase.test.http-client :as client]
@@ -19,13 +25,14 @@
    [metabase.util :as u]
    [metabase.util.i18n :as i18n]
    [metabase.util.string :as string]
+   [throttle.core :as throttle]
    [toucan2.core :as t2]))
 
 (set! *warn-on-reflection* true)
 
 (use-fixtures
   :once
-  (fixtures/initialize :test-users-personal-collections))
+  (fixtures/initialize :test-users-personal-collections :notifications))
 
 (def ^:private user-defaults
   (delay
@@ -69,7 +76,7 @@
           (is (= (set
                   (concat
                    user/admin-or-self-visible-columns
-                   [:common_name :group_ids :personal_collection_id :tenant_collection_id]))
+                   [:common_name :group_ids :personal_collection_id :tenant_collection_id :has_used_password]))
                  (->> result first keys set)))
           ;; just make sure all users are there by checking the emails
           (is (= #{"crowberto@metabase.com"
@@ -616,6 +623,16 @@
                    :common_name "Rasta Toucan"}
                   resp)))))))
 
+(deftest ^:parallel get-user-non-personal-users-test
+  (testing "GET /api/user/:id"
+    (testing "returns 404 for API-key pseudo-users, even for admins (UXW-4240)"
+      (mt/with-temp [:model/User {api-key-user-id :id} {:type :api-key}]
+        (is (= "Not found."
+               (mt/user-http-request :crowberto :get 404 (str "user/" api-key-user-id))))))
+    (testing "returns 404 for the internal user"
+      (is (= "Not found."
+             (mt/user-http-request :crowberto :get 404 (str "user/" config/internal-mb-user-id)))))))
+
 (deftest get-user-structured-attributes-test
   (testing "GET /api/user/:id"
     (testing "includes structured_attributes that tracks attribute provenance"
@@ -625,6 +642,7 @@
                                        :password "p@ssw0rd"
                                        :login_attributes {"role" "admin"
                                                           "department" "engineering"}}]
+        (auth-identity/set-password! (:id user) "p@ssw0rd")
         (let [response (mt/user-http-request :crowberto :get 200 (str "user/" (:id user)))]
           (testing "response includes structured_attributes"
             (is (contains? response :structured_attributes)))
@@ -647,6 +665,7 @@
                                                         "env" "production"}
                                        :login_attributes {"role" "admin"
                                                           "department" "engineering"}}]
+        (auth-identity/set-password! (:id user) "p@ssw0rd")
         (let [response (mt/user-http-request :crowberto :get 200 (str "user/" (:id user)))]
           (testing "User attributes override jwt attributes when keys conflict"
             (is (= {:role {:source "user" :frozen false :value "admin"
@@ -718,6 +737,19 @@
               (is (= {:role {:source "user" :frozen false :value "user"}}
                      (:structured_attributes get-response))))))))))
 
+(deftest ^:parallel update-api-key-user-test
+  (testing "PUT /api/user/:id"
+    (testing "returns 404 for API-key pseudo-users, so login_attributes etc. cannot be set on them (UXW-4240)"
+      (mt/with-temp [:model/User {api-key-user-id :id} {:type :api-key}]
+        (is (= "Not found."
+               (mt/user-http-request :crowberto :put 404 (str "user/" api-key-user-id)
+                                     {:login_attributes {"cat" 50}
+                                      :first_name       "Updated"})))
+        (testing "nothing was updated"
+          (is (=? {:login_attributes nil
+                   :first_name       (comp not #{"Updated"})}
+                  (t2/select-one [:model/User :login_attributes :first_name] :id api-key-user-id))))))))
+
 (deftest combine-function-test
   (testing "combine function merges attributes correctly"
     (testing "basic merging"
@@ -773,6 +805,22 @@
                            (dissoc :user_group_memberships))))
                 (is (= [{:id (:id (perms-group/all-users))}]
                        (:user_group_memberships resp)))))))))))
+
+(deftest create-user-creates-personal-collection-test
+  (testing "POST /api/user"
+    (testing "creates the new User's Personal Collection as part of the request (#78430)"
+      (mt/with-model-cleanup [:model/User :model/Collection]
+        (mt/with-fake-inbox
+          (let [user-id (u/the-id (mt/user-http-request :crowberto :post 200 "user"
+                                                        {:first_name "Personal"
+                                                         :last_name  "Collection"
+                                                         :email      (mt/random-email)}))]
+            (testing "the Collection row exists without anything having hydrated :personal_collection_id"
+              (is (some? (t2/select-one :model/Collection :personal_owner_id user-id))))
+            (testing "so it is immediately visible to GET /api/collection?personal-only=true"
+              (is (contains? (into #{} (map :personal_owner_id)
+                                   (mt/user-http-request :crowberto :get 200 "collection" :personal-only true))
+                             user-id)))))))))
 
 (deftest ^:parallel create-user-non-superuser-test
   (testing "POST /api/user"
@@ -1090,29 +1138,21 @@
                                                 :last_name    "User"
                                                 :email        "testuser@metabase.com"
                                                 :is_superuser true}]
-        (is (= {:specific-errors {:login_attributes {(keyword "@foo") ["login attribute keys must not start with `@`, received: \"@foo\""]}},
-                :errors
-                {:login_attributes
-                 {(keyword "@foo")
-                  "nullable map from <login attribute keys must be a keyword or string, and login attribute keys must not start with `@`> to <anything>"}}}
-               (mt/user-http-request :crowberto :put 400 (str "user/" user-id)
-                                     {:email            "testuser@metabase.com"
-                                      :login_attributes {"@foo" "foo"}}))))))
+        (is (=? {:errors {:login_attributes #(str/includes? % "must not start with `@`")}}
+                (mt/user-http-request :crowberto :put 400 (str "user/" user-id)
+                                      {:email            "testuser@metabase.com"
+                                       :login_attributes {"@foo" "foo"}}))))))
   (testing "POST /api/user"
     (let [user-name (mt/random-name)
           email     (mt/random-email)]
       (mt/with-model-cleanup [:model/User]
         (mt/with-fake-inbox
-          (is (= {:specific-errors {:login_attributes {(keyword "@foo") ["login attribute keys must not start with `@`, received: \"@foo\""]}},
-                  :errors
-                  {:login_attributes
-                   {(keyword "@foo")
-                    "nullable map from <login attribute keys must be a keyword or string, and login attribute keys must not start with `@`> to <anything>"}}}
-                 (mt/user-http-request :crowberto :post 400 "user"
-                                       {:first_name       user-name
-                                        :last_name        user-name
-                                        :email            email
-                                        :login_attributes {"@foo" "bar"}}))))))))
+          (is (=? {:errors {:login_attributes #(str/includes? % "must not start with `@`")}}
+                  (mt/user-http-request :crowberto :post 400 "user"
+                                        {:first_name       user-name
+                                         :last_name        user-name
+                                         :email            email
+                                         :login_attributes {"@foo" "bar"}}))))))))
 
 (deftest ^:parallel updated-user-name-test
   (testing "Test that `metabase.users-rest.api/updated-user-name` works as intended."
@@ -1323,6 +1363,7 @@
       (mt/with-temp [:model/User user {:email "anemail@metabase.com"
                                        :password "def123"
                                        :sso_source "google"}]
+        (auth-identity/set-password! (u/the-id user) "def123")
         (let [creds {:username "anemail@metabase.com"
                      :password "def123"}]
           (is (= "You don't have permissions to do that."
@@ -1333,6 +1374,7 @@
       (mt/with-temp [:model/User user {:email "anemail@metabase.com"
                                        :password "def123"
                                        :sso_source "ldap"}]
+        (auth-identity/set-password! (u/the-id user) "def123")
         (let [creds {:username "anemail@metabase.com"
                      :password "def123"}]
           (is (= "You don't have permissions to do that."
@@ -1345,6 +1387,7 @@
       (mt/with-temp [:model/User user {:email "anemail@metabase.com"
                                        :password "def123"
                                        :sso_source "google"}]
+        (auth-identity/set-password! (u/the-id user) "def123")
         (let [creds {:username "anemail@metabase.com"
                      :password "def123"}]
           (client/client creds :put 200 (format "user/%d" (u/the-id user))
@@ -1353,6 +1396,7 @@
       (mt/with-temp [:model/User user {:email "anemail@metabase.com"
                                        :password "def123"
                                        :sso_source "ldap"}]
+        (auth-identity/set-password! (u/the-id user) "def123")
         (let [creds {:username "anemail@metabase.com"
                      :password "def123"}]
           (client/client creds :put 200 (format "user/%d" (u/the-id user))
@@ -1484,7 +1528,8 @@
 
 (deftest update-locale-test
   (testing "PUT /api/user/:id\n"
-    (mt/with-temp [:model/User {user-id :id, email :email} {:password "p@ssw0rd"}]
+    (mt/with-temp [:model/User {user-id :id, email :email} {}]
+      (auth-identity/set-password! user-id "p@ssw0rd")
       (letfn [(set-locale! [expected-status-code new-locale]
                 (mt/client {:username email, :password "p@ssw0rd"}
                            :put expected-status-code (str "user/" user-id)
@@ -1560,7 +1605,7 @@
       (mt/with-temporary-setting-values [google-auth-client-id "pretend-client-id.apps.googleusercontent.com"
                                          google-auth-enabled true]
         (mt/with-temp [:model/User user {:sso_source :google}]
-          (t2/update! :model/User (u/the-id user)
+          (t2/update! :model/User :id (u/the-id user)
                       {:is_active false})
           (mt/with-temporary-setting-values [google-auth-enabled false]
             (mt/user-http-request :crowberto :put 200 (format "user/%s/reactivate" (u/the-id user)))
@@ -1579,25 +1624,26 @@
 ;;; |                               Updating a Password -- PUT /api/user/:id/password                                |
 ;;; +----------------------------------------------------------------------------------------------------------------+
 
-(defn- user-can-reset-password? [superuser?]
-  (mt/with-temp [:model/User user {:password "def", :is_superuser (boolean superuser?)}]
+(defn- user-can-reset-password! [superuser?]
+  (mt/with-temp [:model/User user {:is_superuser (boolean superuser?)}]
+    (auth-identity/set-password! (:id user) "def")
     (let [creds {:username (:email user), :password "def"}
-          hashed-password (t2/select-one-fn :password :model/User, :%lower.email (u/lower-case-en (:email user)))]
-      ;; use API to reset the users password
+          password-hash (fn [] (:password_hash (t2/select-one-fn :credentials :model/AuthIdentity
+                                                                 :user_id (:id user), :provider "password")))
+          original-hash (password-hash)]
       (mt/client creds :put 200 (format "user/%d/password" (:id user)) {:password "abc123!!DEF"
                                                                         :old_password "def"})
-      ;; now simply grab the lastest pass from the db and compare to the one we have from before reset
-      (not= hashed-password (t2/select-one-fn :password :model/User, :%lower.email (u/lower-case-en (:email user)))))))
+      (not= original-hash (password-hash)))))
 
 (deftest can-reset-password-test
   (testing "PUT /api/user/:id/password"
     (testing "Test that we can reset our own password. If user is a"
       (testing "superuser"
         (is (true?
-             (user-can-reset-password? :superuser))))
+             (user-can-reset-password! :superuser))))
       (testing "non-superuser"
         (is (true?
-             (user-can-reset-password? (not :superuser))))))))
+             (user-can-reset-password! (not :superuser))))))))
 
 (deftest reset-password-permissions-test
   (testing "PUT /api/user/:id/password"
@@ -1606,6 +1652,60 @@
              (mt/user-http-request :rasta :put 403 (format "user/%d/password" (mt/user->id :trashbird))
                                    {:password "whateverUP12!!"
                                     :old_password "whatever"}))))))
+
+(deftest reset-password-sso-user-not-found-test
+  (testing "PUT /api/user/:id/password as an admin for a user whose SSO provider is enabled gets a 404"
+    (mt/with-temp [:model/User {user-id :id} {:first_name "Test"
+                                              :last_name  "User"
+                                              :email      "ssouser@test.com"
+                                              :sso_source "google"}]
+      (let [set-password! (fn [expected-status]
+                            (mt/user-http-request :crowberto :put expected-status (format "user/%d/password" user-id)
+                                                  {:password "whateverUP12!!"}))
+            password-hash (fn []
+                            (:password_hash (t2/select-one-fn :credentials :model/AuthIdentity
+                                                              :user_id user-id, :provider "password")))
+            original-hash (password-hash)]
+        (mt/with-premium-features #{}
+          (mt/with-temporary-setting-values [google-auth-client-id "pretend-client-id.apps.googleusercontent.com"
+                                             google-auth-enabled   true]
+            (set-password! 404)
+            (is (= original-hash (password-hash))))
+          (testing "once the provider is disabled the admin can set a password again"
+            (set-password! 204)
+            (is (not= original-hash (password-hash)))))))))
+
+(deftest reset-password-audit-log-test
+  (testing "PUT /api/user/:id/password records who changed whose password in the audit log"
+    (mt/with-premium-features #{:audit-app}
+      (mt/with-temp [:model/User {user-id :id} {}]
+        (auth-identity/set-password! user-id "oldPASSWORD12!!")
+        (testing "when an admin sets another user's password"
+          (mt/user-http-request :crowberto :put 204 (format "user/%d/password" user-id)
+                                {:password "adminSET12!!pw"})
+          (is (= {:topic    :password-changed
+                  :user_id  (mt/user->id :crowberto)
+                  :model    "User"
+                  :model_id user-id
+                  :details  {}}
+                 (mt/latest-audit-log-entry :password-changed user-id))))
+        (testing "when a user changes their own password"
+          (mt/user-http-request user-id :put 200 (format "user/%d/password" user-id)
+                                {:password     "selfSET12!!pw"
+                                 :old_password "adminSET12!!pw"})
+          (is (= {:topic    :password-changed
+                  :user_id  user-id
+                  :model    "User"
+                  :model_id user-id
+                  :details  {}}
+                 (mt/latest-audit-log-entry :password-changed user-id)))))
+      (testing "nothing is recorded when the change is refused"
+        (mt/with-temp [:model/User {sso-user-id :id} {:sso_source "google"}]
+          (mt/with-temporary-setting-values [google-auth-client-id "pretend-client-id.apps.googleusercontent.com"
+                                             google-auth-enabled   true]
+            (mt/user-http-request :crowberto :put 404 (format "user/%d/password" sso-user-id)
+                                  {:password "whateverUP12!!"})
+            (is (nil? (mt/latest-audit-log-entry :password-changed sso-user-id)))))))))
 
 (deftest reset-password-input-validation-test
   (testing "PUT /api/user/:id/password"
@@ -1618,19 +1718,123 @@
                                     {:password "whateverUP12!!"
                                      :old_password "mismatched"}))))))
 
+(deftest reset-password-old-password-check-is-throttled-test
+  (testing "PUT /api/user/:id/password - repeated wrong old_password attempts are throttled"
+    (mt/with-temp [:model/User user {:is_superuser false}]
+      (auth-identity/set-password! (:id user) "correct-horse-1!")
+      (let [creds     {:username (:email user) :password "correct-horse-1!"}
+            wrong     (fn [] (mt/client creds :put 400 (format "user/%d/password" (:id user))
+                                        {:password "abc123!!DEF" :old_password "wrong"}))
+            throttler (throttle/make-throttler :user-id :attempts-threshold 3)]
+        (with-redefs [api.user/password-change-throttler throttler]
+          (testing "attempts up to the threshold return the normal Invalid password error"
+            (dotimes [_ 3]
+              (is (=? {:errors {:old_password "Invalid password"}} (wrong)))))
+          (testing "the next attempt is throttled, not a fresh password check"
+            (is (re-find #"^Too many attempts!"
+                         (get-in (mt/client creds :put 400 (format "user/%d/password" (:id user))
+                                            {:password "abc123!!DEF" :old_password "wrong"})
+                                 [:errors :user-id] "")))))))))
+
+(deftest reset-password-verifies-old-password-against-auth-identity-test
+  (testing "PUT /api/user/:id/password"
+    (testing "old_password is checked against the password AuthIdentity, like login, not the legacy core_user columns"
+      (mt/with-temp [:model/User user {:is_superuser false}]
+        (auth-identity/set-password! (:id user) "def")
+        (t2/update! (t2/table-name :model/User) :id (:id user) {:password "not-a-bcrypt-hash", :password_salt "stale"})
+        (is (=? {:success true}
+                (mt/client {:username (:email user), :password "def"}
+                           :put 200 (format "user/%d/password" (:id user))
+                           {:password "abc123!!DEF", :old_password "def"})))
+        (testing "the new password authenticates and the stale core_user columns are left untouched"
+          (is (some? (mt/client :post 200 "session" {:username (:email user), :password "abc123!!DEF"})))
+          (is (= {:password "not-a-bcrypt-hash", :password_salt "stale"}
+                 (into {} (t2/select-one [:model/User :password :password_salt] :id (:id user))))))))))
+
 (deftest reset-password-session-test
   (testing "PUT /api/user/:id/password"
     (testing "Test that we return a session if we are changing our own password"
-      (mt/with-temp [:model/User user {:password "def", :is_superuser false}]
+      (mt/with-temp [:model/User user {:is_superuser false}]
+        (auth-identity/set-password! (:id user) "def")
         (let [creds {:username (:email user), :password "def"}]
           (is (=? {:session_id string/valid-uuid?
                    :success true}
                   (mt/client creds :put 200 (format "user/%d/password" (:id user)) {:password "abc123!!DEF"
                                                                                     :old_password "def"}))))))
     (testing "Test that we don't return a session if we are changing our someone else's password as a superuser"
-      (mt/with-temp [:model/User user {:password "def", :is_superuser false}]
+      (mt/with-temp [:model/User user {:is_superuser false}]
+        (auth-identity/set-password! (:id user) "def")
         (is (nil? (mt/user-http-request :crowberto :put 204 (format "user/%d/password" (:id user)) {:password "abc123!!DEF"
                                                                                                     :old_password "def"})))))))
+
+(defn- generate-session!
+  [user-id auth-identity-id & {:keys [mfa_auth_identity_id]}]
+  (let [session-id (session/generate-session-id)
+        session-key (str (random-uuid))
+        session-key-hashed (session/hash-session-key session-key)]
+    (t2/insert! :model/Session {:id session-id
+                                :key_hashed session-key-hashed
+                                :user_id user-id
+                                :auth_identity_id auth-identity-id
+                                :mfa_auth_identity_id mfa_auth_identity_id})
+    session-key))
+
+(deftest reset-password-propagates-mfa-test
+  (testing "PUT /api/user/:id/password"
+    (testing "Test that the session returned has the same MFA method as the initial session"
+      (mt/when-ee-evailable
+       (mt/with-premium-features #{:multi-factor-auth}
+         (mt/with-temp [:model/User user {:is_superuser false}]
+           (auth-identity/set-password! (:id user) "def")
+           (let [user-id               (:id user)
+                 auth-identity         (t2/select-one :model/AuthIdentity :user_id user-id)
+                 totp-auth-identity-id (t2/insert-returning-pk! :model/AuthIdentity {:user_id  user-id
+                                                                                     :provider "totp"})
+                 original-session-key  (generate-session! user-id
+                                                          (:id auth-identity)
+                                                          :mfa_auth_identity_id totp-auth-identity-id)
+                 original-session      (t2/select-one
+                                        :model/Session
+                                        :key_hashed (session/hash-session-key original-session-key))
+                 resp                  (mt/client original-session-key
+                                                  :put 200 (format "user/%d/password" user-id)
+                                                  {:password "abc123!!DEF"
+                                                   :old_password "def"})]
+             (is (=? {:session_id string/valid-uuid?
+                      :success true}
+                     resp))
+             ;; Original session should be gone
+             (is (not (t2/exists?
+                       :model/Session
+                       :key_hashed (session/hash-session-key original-session-key))))
+             (let [new-session-key  (:session_id resp)
+                   new-session      (t2/select-one
+                                     :model/Session
+                                     :key_hashed (session/hash-session-key new-session-key))]
+               ;; Both the new and the old session should have an mfa id
+               (is (some? (:mfa_auth_identity_id original-session)))
+               (is (some? (:mfa_auth_identity_id new-session)))
+               ;; Which is the same
+               (is (= (:mfa_auth_identity_id original-session)
+                      (:mfa_auth_identity_id new-session)))
+               ;; But they should be distinct sessions
+               (is (not= (:id original-session) (:id new-session)))))))))))
+
+(deftest reset-password-invalidates-existing-sessions-test
+  (testing "PUT /api/user/:id/password invalidates the user's existing sessions"
+    (mt/with-temp [:model/User user {:is_superuser false}]
+      (auth-identity/set-password! (:id user) "def")
+      (let [session (auth-identity/create-session-with-auth-tracking!
+                     user
+                     {:device_id "test-device" :embedded false :token_exchange false
+                      :device_description "Test" :ip_address "127.0.0.1"}
+                     :provider/password)]
+        (is (some? (t2/select-one :model/Session :id (:id session)))
+            "sanity check: the session exists before the password change")
+        (mt/user-http-request :crowberto :put 204 (format "user/%d/password" (:id user))
+                              {:password "abc123!!DEF", :old_password "def"})
+        (is (nil? (t2/select-one :model/Session :id (:id session)))
+            "the user's pre-existing session should be deleted after the password change")))))
 
 ;;; +----------------------------------------------------------------------------------------------------------------+
 ;;; |                             Deleting (Deactivating) a User -- DELETE /api/user/:id                             |
@@ -1683,6 +1887,7 @@
                                                  :last_name (mt/random-name)
                                                  :email "def@metabase.com"
                                                  :password "def123"}]
+          (auth-identity/set-password! id "def123")
           (let [creds {:username "def@metabase.com"
                        :password "def123"}]
             (testing "defaults to true"
@@ -1770,7 +1975,130 @@
       (mt/user-http-request :crowberto :post 404
                             (format "user/%d/password-reset-url" user-id)))))
 
+(deftest password-reset-url-sso-user-not-found-test
+  (testing "POST /api/user/:id/password-reset-url with a user having sso configured gets a 404"
+    (mt/with-temp [:model/User {user-id :id} {:first_name "Test"
+                                              :last_name "User"
+                                              :email "ssouser@test.com"
+                                              :sso_source "google"}]
+      (mt/with-premium-features #{}
+        (mt/with-temporary-setting-values [google-auth-client-id "pretend-client-id.apps.googleusercontent.com"
+                                           google-auth-enabled   true]
+          (mt/user-http-request :crowberto :post 404
+                                (format "user/%d/password-reset-url" user-id)))
+        (mt/user-http-request :crowberto :post 200
+                              (format "user/%d/password-reset-url" user-id)))
+      (mt/user-http-request :crowberto :post 200
+                            (format "user/%d/password-reset-url" user-id)))))
+
+(deftest sso-user-with-used-password-can-be-given-password-test
+  (testing "admin can set or reset password of SSO user with enabled provider only when password is used, expired or not"
+    (doseq [[password-attrs expected-status] [[{:last_used_at (t/offset-date-time)} 200]
+                                              [{} 404]
+                                              [{:last_used_at (t/offset-date-time)
+                                                :expires_at   (t/minus (t/offset-date-time) (t/days 1))} 200]]]
+      (testing (pr-str password-attrs)
+        (mt/with-temp [:model/User {user-id :id} {:sso_source "google"}
+                       :model/AuthIdentity _ (merge {:user_id     user-id
+                                                     :provider    "password"
+                                                     :credentials {:plaintext_password "oldPassword12!!"}}
+                                                    password-attrs)]
+          (mt/with-premium-features #{}
+            (mt/with-temporary-setting-values [google-auth-client-id "pretend-client-id.apps.googleusercontent.com"
+                                               google-auth-enabled   true]
+              (mt/user-http-request :crowberto :post expected-status (format "user/%d/password-reset-url" user-id))
+              (mt/user-http-request :crowberto :put (if (= 200 expected-status) 204 404)
+                                    (format "user/%d/password" user-id)
+                                    {:password "newPassword12!!"}))))))))
+
+(deftest ldap-user-password-reset-url-test
+  (testing "admin can create reset link for LDAP user with used password only when directory lacks them"
+    (ldap.test/with-ldap-server!
+      (doseq [[email expected-status] [["sally.brown@metabase.com" 404]
+                                       ["removed-ldap-user@metabase.com" 200]]]
+        (testing email
+          (mt/with-temp [:model/User {user-id :id} {:email email :sso_source "ldap"}
+                         :model/AuthIdentity _ {:user_id      user-id
+                                                :provider     "password"
+                                                :credentials  {:plaintext_password "somePassword12!!"}
+                                                :last_used_at (t/offset-date-time)}]
+            (mt/user-http-request :crowberto :post expected-status (format "user/%d/password-reset-url" user-id))
+            (mt/user-http-request :crowberto :put (if (= 200 expected-status) 204 404)
+                                  (format "user/%d/password" user-id)
+                                  {:password "newPassword12!!"})))))))
+
+(deftest has-used-password-test
+  (testing "GET /api/user and GET /api/user/:id report to admins whether user has used password"
+    (mt/with-temp [:model/User {expired-user-id :id} {}
+                   :model/AuthIdentity _ {:user_id      expired-user-id
+                                          :provider     "password"
+                                          :credentials  {:plaintext_password "somePassword12!!"}
+                                          :last_used_at (t/offset-date-time)
+                                          :expires_at   (t/minus (t/offset-date-time) (t/days 1))}
+                   :model/User {used-user-id :id} {}
+                   :model/AuthIdentity _ {:user_id      used-user-id
+                                          :provider     "password"
+                                          :credentials  {:plaintext_password "somePassword12!!"}
+                                          :last_used_at (t/offset-date-time)}
+                   :model/User {unused-user-id :id} {}
+                   :model/AuthIdentity _ {:user_id     unused-user-id
+                                          :provider    "password"
+                                          :credentials {:plaintext_password "somePassword12!!"}}]
+      (is (=? {:has_used_password true} (mt/user-http-request :crowberto :get 200 (format "user/%d" expired-user-id))))
+      (is (=? {:has_used_password true} (mt/user-http-request :crowberto :get 200 (format "user/%d" used-user-id))))
+      (is (=? {:has_used_password false} (mt/user-http-request :crowberto :get 200 (format "user/%d" unused-user-id))))
+      (let [id->has-used-password (into {}
+                                        (map (juxt :id :has_used_password))
+                                        (:data (mt/user-http-request :crowberto :get 200 "user")))]
+        (is (true? (id->has-used-password expired-user-id)))
+        (is (true? (id->has-used-password used-user-id)))
+        (is (false? (id->has-used-password unused-user-id))))
+      (testing "GET /api/user/current reports it to user themself"
+        (is (=? {:has_used_password false} (mt/user-http-request unused-user-id :get 200 "user/current")))
+        (is (=? {:has_used_password true} (mt/user-http-request used-user-id :get 200 "user/current")))))))
+
+(mt/when-ee-evailable
+ (deftest has-used-password-hidden-from-group-managers-test
+   (testing "GET /api/user/:id does not show group managers whether another user has used password"
+     (mt/with-premium-features #{:advanced-permissions}
+       (mt/with-temp [:model/PermissionsGroup {group-id :id} {}
+                      :model/PermissionsGroupMembership _ {:user_id          (mt/user->id :rasta)
+                                                           :group_id         group-id
+                                                           :is_group_manager true}]
+         (let [response (mt/user-http-request :rasta :get 200 (format "user/%d" (mt/user->id :crowberto)))]
+           (is (= "crowberto@metabase.com" (:email response)))
+           (is (not (contains? response :has_used_password)))))))))
+
 (deftest password-reset-url-nonexistent-user-not-found-test
   (testing "POST /api/user/:id/password-reset-url nonexistent user gets 404"
     (mt/user-http-request :crowberto :post 404
                           "user/999999/password-reset-url")))
+
+(deftest create-user-without-names-test
+  (testing "POST /api/user succeeds when first and last name are omitted (#22754)"
+    (mt/with-model-cleanup [:model/User]
+      (mt/with-fake-inbox
+        (let [email (mt/random-email)
+              resp  (mt/user-http-request :crowberto :post 200 "user" {:email email})]
+          (is (=? {:first_name nil
+                   :last_name  nil
+                   :email      email}
+                  resp)))))))
+
+(deftest update-blank-name-rejected-test
+  (testing "PUT /api/user/:id rejects a blank/whitespace first_name (#46449)"
+    (mt/with-temp [:model/User {id :id} {}]
+      (let [resp (mt/user-http-request :crowberto :put 400 (str "user/" id) {:first_name " "})]
+        (is (contains? (:errors resp) :first_name))))))
+
+(deftest invite-email-links-to-password-reset-test
+  (testing "POST /api/user with SMTP configured sends an invite email linking to the set-a-password flow (#23630)"
+    (mt/with-model-cleanup [:model/User]
+      (notification.tu/with-send-notification-sync
+        (mt/with-fake-inbox
+          (let [email (mt/random-email)]
+            (mt/user-http-request :crowberto :post 200 "user"
+                                  {:first_name "Inv" :last_name "Itee" :email email})
+            (let [body (-> @mt/inbox (get email) first :body first :content)]
+              (is (some? body))
+              (is (re-find #"/auth/reset_password/" body)))))))))

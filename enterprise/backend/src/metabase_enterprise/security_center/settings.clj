@@ -9,7 +9,7 @@
   (deferred-tru "List of email recipients for Security Center notifications.")
   :type       :json
   :default    nil
-  :encryption :no
+  :encryption :when-encryption-key-set
   :feature    :admin-security-center
   :visibility :admin
   :export?    false
@@ -32,7 +32,7 @@
   (deferred-tru "Slack channel for Security Center notifications. Null means Slack notifications are disabled.")
   :type       :string
   :default    nil
-  :encryption :no
+  :encryption :when-encryption-key-set
   :feature    :admin-security-center
   :visibility :admin
   :export?    false
@@ -65,6 +65,32 @@
 (defsetting security-center-last-synced-at
   (deferred-tru "Timestamp of the last successful Security Center advisory sync.")
   :type               :timestamp
+  :default            nil
+  :encryption         :no
+  :feature            :admin-security-center
+  :visibility         :internal
+  :export?            false
+  :doc                false
+  :audit              :never
+  :include-in-list?   false
+  :can-read-from-env? false)
+
+(defsetting security-center-last-sync-attempted-at
+  "Timestamp of the last Security Center advisory sync attempt, successful or not."
+  :type               :timestamp
+  :default            nil
+  :encryption         :no
+  :feature            :admin-security-center
+  :visibility         :internal
+  :export?            false
+  :doc                false
+  :audit              :never
+  :include-in-list?   false
+  :can-read-from-env? false)
+
+(defsetting security-center-last-sync-error
+  "Error message of the last Security Center advisory sync, or nil if it succeeded."
+  :type               :string
   :default            nil
   :encryption         :no
   :feature            :admin-security-center

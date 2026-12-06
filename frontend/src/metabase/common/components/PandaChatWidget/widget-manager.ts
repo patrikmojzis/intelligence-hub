@@ -40,6 +40,10 @@ const AUTHENTICATION_TIMEOUT_MS = 10_000;
 
 let loaderPromise: Promise<PandaChatWidgetFactory> | null = null;
 let activeWidget: PandaChatWidget | null = null;
+let activeConfig: Pick<
+  PandaChatSession,
+  "baseUrl" | "publicKey" | "issuer"
+> | null = null;
 let pendingWidget: PandaChatWidget | null = null;
 let activeGeneration = 0;
 
@@ -48,6 +52,10 @@ function loaderUrl(baseUrl: string) {
 }
 
 function ensureLoader(session: PandaChatSession) {
+  // The page CSP and the widget loader must both trust this exact origin.
+  if (session.baseUrl !== "https://chat.salespanda.app") {
+    throw new Error("Untrusted Panda Chat origin");
+  }
   if (window.PandaChatWidget?.create) {
     return Promise.resolve(window.PandaChatWidget);
   }
@@ -63,10 +71,6 @@ function ensureLoader(session: PandaChatSession) {
     script.dataset.publicKey = session.publicKey;
     script.dataset.baseUrl = session.baseUrl;
     script.dataset.launcher = "false";
-    const nonce = getCspNonce();
-    if (nonce) {
-      script.nonce = nonce;
-    }
     script.addEventListener("load", () => {
       const factory = window.PandaChatWidget;
       if (!factory?.create) {
@@ -132,6 +136,7 @@ export function destroyActivePandaChatWidget(widget?: PandaChatWidget) {
   const previousActive = activeWidget;
   const previousPending = pendingWidget;
   activeWidget = null;
+  activeConfig = null;
   pendingWidget = null;
   destroy(previousActive);
   if (previousPending !== previousActive) {
@@ -177,6 +182,8 @@ export async function activatePandaChatWidget(
 
     pendingWidget = null;
     activeWidget = widget;
+    const { baseUrl, publicKey, issuer } = session;
+    activeConfig = { baseUrl, publicKey, issuer };
     return widget;
   } catch (error) {
     if (!ownsPendingWidget(widget, generation)) {
@@ -193,6 +200,14 @@ export async function refreshPandaChatWidget(
   session: PandaChatSession,
 ) {
   if (widget !== activeWidget) {
+    return false;
+  }
+  if (
+    activeConfig?.baseUrl !== session.baseUrl ||
+    activeConfig.publicKey !== session.publicKey ||
+    activeConfig.issuer !== session.issuer
+  ) {
+    destroyActivePandaChatWidget(widget);
     return false;
   }
   try {

@@ -9,6 +9,8 @@
    [metabase.channel.core :as channel]
    [metabase.channel.impl.http-test :as channel.http-test]
    [metabase.channel.render.body :as body]
+   [metabase.lib.core :as lib]
+   [metabase.lib.metadata :as lib.metadata]
    [metabase.notification.test-util :as notification.tu]
    [metabase.pulse.models.pulse :as models.pulse]
    [metabase.pulse.send :as pulse.send]
@@ -163,7 +165,7 @@
                             (pulse.test-util/with-captured-channel-send-messages!
                               (mt/with-temporary-setting-values [site-url "https://testmb.com"]
                                 (notification.tu/with-javascript-visualization-stub
-                                  (pulse.send/send-pulse! (t2/select-one :model/Pulse pulse-id))))))))
+                                  (pulse.send/send-pulse! (t2/select-one :model/Pulse :id pulse-id))))))))
                       (thunk []
                         (if fixture
                           (fixture {:card-id card-id, :pulse-id pulse-id} thunk*)
@@ -221,12 +223,12 @@
 
      :http
      (fn [{:keys [card-id pulse-id]} [request]]
-       (let [pulse (t2/select-one :model/Pulse pulse-id)
-             card  (t2/select-one :model/Card card-id)]
+       (let [pulse (t2/select-one :model/Pulse :id pulse-id)
+             card  (t2/select-one :model/Card :id card-id)]
          (is (=? {:body {:type               "alert"
                          :alert_id           pulse-id
                          :alert_creator_id   (mt/malli=? int?)
-                         :alert_creator_name (t2/select-one-fn :common_name :model/User (:creator_id pulse))
+                         :alert_creator_name (t2/select-one-fn :common_name :model/User :id (:creator_id pulse))
                          :data               {:type          "question"
                                               :question_id   card-id
                                               :question_name (:name card)
@@ -243,6 +245,9 @@
 
            :fixture
            (fn [_ thunk]
+             ;; `with-redefs`: wrap-function returns a reify implementing only fixed `invoke` arities. The
+             ;; dynamic proxy invokes through `apply`, which needs `applyTo` and throws AbstractMethodError.
+             #_{:clj-kondo/ignore [:metabase/prefer-with-dynamic-fn-redefs]}
              (with-redefs [body/attached-results-text (pulse.test-util/wrap-function @#'body/attached-results-text)]
                (thunk)))
 
@@ -638,7 +643,7 @@
             (is (= {:channel/email 1}
                    (update-vals
                     (pulse.test-util/with-captured-channel-send-messages!
-                      (pulse.send/send-pulse! (t2/select-one :model/Pulse pulse-id)))
+                      (pulse.send/send-pulse! (t2/select-one :model/Pulse :id pulse-id)))
                     count)))))))))
 
 (deftest alert-send-to-channel-e2e-test
@@ -650,7 +655,7 @@
                       (swap! requests conj req)
                       {:status 200
                        :body   "ok"}))]
-      (mt/with-temporary-setting-values [http-channel-host-strategy :allow-all]
+      (mt/with-temp-env-var-value! [mb-http-channel-allowed-networks "allow-all"]
         (notification.tu/with-notification-testing-setup!
           (channel.http-test/with-server [url [endpoint]]
             (mt/with-temp
@@ -665,7 +670,7 @@
                :model/PulseChannel _              {:pulse_id pulse-id
                                                    :channel_type "http"
                                                    :channel_id   (:id channel)}]
-              (pulse.send/send-pulse! (t2/select-one :model/Pulse pulse-id))
+              (pulse.send/send-pulse! (t2/select-one :model/Pulse :id pulse-id))
               (is (=? {:body {:alert_creator_id   (mt/user->id :rasta)
                               :alert_creator_name "Rasta Toucan"
                               :alert_id           pulse-id
@@ -692,6 +697,24 @@
     (is (empty? (-> (pulse.test-util/with-captured-channel-send-messages!
                       (pulse.send/send-pulse! (models.pulse/retrieve-notification pulse-id)))
                     :channel/email)))))
+
+(deftest send-pulse-with-no-self-service-creator-test
+  (testing "A dashboard subscription still sends successfully when its creator has no data permissions on the underlying table (#18009)"
+    (let [mp (mt/metadata-provider)]
+      (mt/with-temp [:model/Dashboard {dash-id :id} {}
+                     :model/Card      {card-id :id} {:dataset_query (-> (lib/query mp (lib.metadata/table mp (mt/id :orders)))
+                                                                        (lib/aggregate (lib/count)))}
+                     :model/DashboardCard {dc-id :id} {:dashboard_id dash-id :card_id card-id}]
+        (mt/with-no-data-perms-for-all-users!
+          (with-pulse-for-card [{pulse-id :id}
+                                {:card       card-id
+                                 :pulse      {:dashboard_id dash-id :creator_id (mt/user->id :rasta)}
+                                 :pulse-card {:dashboard_card_id dc-id}}]
+            (mt/with-fake-inbox
+              (let [results (pulse.test-util/with-captured-channel-send-messages!
+                              (mt/with-temporary-setting-values [site-url "https://testmb.com"]
+                                (pulse.send/send-pulse! (t2/select-one :model/Pulse :id pulse-id))))]
+                (is (seq (:channel/email results)))))))))))
 
 (deftest send-skip-alert-test
   (testing "alerts are skipped (#63189)"

@@ -3,6 +3,7 @@ import { getLibQuery } from "metabase/transforms/utils";
 import * as Lib from "metabase-lib";
 import { DEFAULT_TEST_QUERY, SAMPLE_PROVIDER } from "metabase-lib/test-helpers";
 import type {
+  DatabaseId,
   RemoteSyncEntity,
   RemoteSyncEntityStatus,
 } from "metabase-types/api";
@@ -45,7 +46,9 @@ jest.mock("metabase-lib", () => ({
 
 const query = Lib.createTestQuery(SAMPLE_PROVIDER, DEFAULT_TEST_QUERY);
 
+// Unjustified type cast. FIXME
 const mockGetLibQuery = getLibQuery as jest.MockedFunction<typeof getLibQuery>;
+// Unjustified type cast. FIXME
 const mockTemplateTags = Lib.templateTags as jest.MockedFunction<
   typeof Lib.templateTags
 >;
@@ -185,16 +188,22 @@ describe("getSyncColorForEntities", () => {
     expect(getSyncColorForEntities([])).toBeUndefined();
   });
 
-  it("colors a created entity green (success)", () => {
-    expect(getSyncColorForEntities([dirtyEntity("create")])).toBe("success");
+  it("colors a created entity green (feedback-positive)", () => {
+    expect(getSyncColorForEntities([dirtyEntity("create")])).toBe(
+      "feedback-positive",
+    );
   });
 
-  it("colors an updated entity amber (warning)", () => {
-    expect(getSyncColorForEntities([dirtyEntity("update")])).toBe("warning");
+  it("colors an updated entity amber (feedback-warning)", () => {
+    expect(getSyncColorForEntities([dirtyEntity("update")])).toBe(
+      "feedback-warning",
+    );
   });
 
-  it("colors a removed entity red (danger)", () => {
-    expect(getSyncColorForEntities([dirtyEntity("removed")])).toBe("danger");
+  it("colors a removed entity red (feedback-negative)", () => {
+    expect(getSyncColorForEntities([dirtyEntity("removed")])).toBe(
+      "feedback-negative",
+    );
   });
 });
 
@@ -215,22 +224,26 @@ describe("getFolderSyncColor", () => {
   });
 
   it("colors a brand-new folder green", () => {
-    expect(getFolderSyncColor([collection(1, "create")], 1)).toBe("success");
+    expect(getFolderSyncColor([collection(1, "create")], 1)).toBe(
+      "feedback-positive",
+    );
   });
 
   it("colors a renamed or moved folder amber, not green", () => {
-    expect(getFolderSyncColor([collection(1, "update")], 1)).toBe("warning");
+    expect(getFolderSyncColor([collection(1, "update")], 1)).toBe(
+      "feedback-warning",
+    );
   });
 
   it("colors an existing folder amber when it only contains new children", () => {
     expect(getFolderSyncColor([childTransform(1, "create")], 1)).toBe(
-      "warning",
+      "feedback-warning",
     );
   });
 
   it("colors an existing folder amber when a child was removed", () => {
     expect(getFolderSyncColor([childTransform(1, "removed")], 1)).toBe(
-      "warning",
+      "feedback-warning",
     );
   });
 
@@ -240,7 +253,7 @@ describe("getFolderSyncColor", () => {
         [collection(1, "create"), childTransform(1, "create")],
         1,
       ),
-    ).toBe("success");
+    ).toBe("feedback-positive");
   });
 
   it("keeps nested brand-new folders green (new folder > new folder > new transform)", () => {
@@ -249,25 +262,29 @@ describe("getFolderSyncColor", () => {
       collection(2, "create"),
       childTransform(2, "create"),
     ];
-    expect(getFolderSyncColor(subtree, 1)).toBe("success");
+    expect(getFolderSyncColor(subtree, 1)).toBe("feedback-positive");
     expect(
       getFolderSyncColor(
         [collection(2, "create"), childTransform(2, "create")],
         2,
       ),
-    ).toBe("success");
+    ).toBe("feedback-positive");
   });
 });
 
 describe("getIncrementalWarning", () => {
   const metadata = createMockMetadata({});
+  const getMetadataProvider = (databaseId: DatabaseId | null) =>
+    Lib.metadataProvider(databaseId, metadata);
 
   it("should return undefined for non-incremental transform", () => {
     const transform = createMockTransform({
       target: createMockTransformTarget({ type: "table" }),
     });
 
-    expect(getIncrementalWarning(transform, metadata)).toBeUndefined();
+    expect(
+      getIncrementalWarning(transform, getMetadataProvider),
+    ).toBeUndefined();
   });
 
   it("should warn when native query has no table variables", () => {
@@ -285,7 +302,7 @@ describe("getIncrementalWarning", () => {
       target: createMockTransformTarget({ type: "table-incremental" }),
     });
 
-    const result = getIncrementalWarning(transform, metadata);
+    const result = getIncrementalWarning(transform, getMetadataProvider);
     expect(result).toMatch(/table variable/);
   });
 
@@ -297,7 +314,7 @@ describe("getIncrementalWarning", () => {
       target: createMockTransformTarget({ type: "table-incremental" }),
     });
 
-    const result = getIncrementalWarning(transform, metadata);
+    const result = getIncrementalWarning(transform, getMetadataProvider);
     expect(result).toMatch(/table variable/);
   });
 
@@ -321,7 +338,7 @@ describe("getIncrementalWarning", () => {
       target: createMockTransformTarget({ type: "table-incremental" }),
     });
 
-    const result = getIncrementalWarning(transform, metadata);
+    const result = getIncrementalWarning(transform, getMetadataProvider);
     expect(result).toMatch(/checkpoint field/);
   });
 
@@ -349,7 +366,9 @@ describe("getIncrementalWarning", () => {
       target: createMockTransformTarget({ type: "table-incremental" }),
     });
 
-    expect(getIncrementalWarning(transform, metadata)).toBeUndefined();
+    expect(
+      getIncrementalWarning(transform, getMetadataProvider),
+    ).toBeUndefined();
   });
 
   it("should warn when mbql incremental transform has no checkpoint field", () => {
@@ -358,7 +377,7 @@ describe("getIncrementalWarning", () => {
       target: createMockTransformTarget({ type: "table-incremental" }),
     });
 
-    const result = getIncrementalWarning(transform, metadata);
+    const result = getIncrementalWarning(transform, getMetadataProvider);
     expect(result).toMatch(/checkpoint field/);
   });
 
@@ -376,6 +395,8 @@ describe("getIncrementalWarning", () => {
       target: createMockTransformTarget({ type: "table-incremental" }),
     });
 
-    expect(getIncrementalWarning(transform, metadata)).toBeUndefined();
+    expect(
+      getIncrementalWarning(transform, getMetadataProvider),
+    ).toBeUndefined();
   });
 });
