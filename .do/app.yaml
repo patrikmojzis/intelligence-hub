@@ -76,6 +76,24 @@ services:
         value: https://${APP_DOMAIN_NAME}
         scope: RUN_TIME
         type: GENERAL
+      # One instance and one PostgreSQL warehouse share 22 ordinary slots
+      # with the chat widget and other services. Quartz has a separate pool.
+      - key: MB_APPLICATION_DB_MAX_CONNECTION_POOL_SIZE
+        value: "8"
+        scope: RUN_TIME
+        type: GENERAL
+      - key: MB_QUARTZ_MAX_CONNECTION_POOL_SIZE
+        value: "2"
+        scope: RUN_TIME
+        type: GENERAL
+      - key: MB_JDBC_DATA_WAREHOUSE_MAX_CONNECTION_POOL_SIZE
+        value: "4"
+        scope: RUN_TIME
+        type: GENERAL
+      - key: MB_APPLICATION_DB_MAX_IDLE_TIME_EXCESS_CONNECTIONS_SECONDS
+        value: "60"
+        scope: RUN_TIME
+        type: GENERAL
       - key: MB_DB_CONNECTION_URI
         value: ${MB_DB_CONNECTION_URI}
         scope: RUN_TIME
